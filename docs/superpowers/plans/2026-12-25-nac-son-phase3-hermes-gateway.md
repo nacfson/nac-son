@@ -6,7 +6,7 @@
 
 **Architecture:** `crates/nacson-gateway` reads `~/.hermes` profiles, `SOUL.md`, `SKILL.md`, and read-only imported FTS5 memories, executes `BotSession` turns through `nacson-vcs-pty`'s user-authenticated `AgentProviderDriver` instances with `ReadOnlyCommandGuard`, speaks upstream Hermes's exact OS-user host-rendezvous lock, single-line JSON `gateway.sock` control protocol, and headless `bot_relay` router, activates pure-Rust default messaging connectors from `~/.hermes` credentials, and exposes four loopback MCP tools (`session_spawn_worktree`, `session_send`, `session_inspect`, `session_escalate_gate`) directly to `nacson-core` and `nacson-ssh`.
 
-**Tech Stack:** Rust 2024 edition (`PATH="$HOME/.cargo/bin:$PATH"`), `tokio`, `rusqlite` (bundled with `fts5`), `serde_json`, `serde_yaml`, `sha2`, `libc`/`nix` (`flock`), `reqwest`/`tokio-tungstenite`, permissive `zeroclaw`-ported Rust channel adapters, `nacson-proto`, `nacson-core`, `nacson-vcs-pty`, `nacson-ssh`.
+**Tech Stack:** Rust 2024 edition (`PATH="$HOME/.cargo/bin:$PATH"`), `tokio`, `rusqlite` (bundled with `fts5`), `serde_json`, `serde_yaml`, `sha2`, `libc`/`nix` (`flock`), `reqwest`/`tokio-tungstenite`, `proptest`, permissive `zeroclaw`-ported Rust channel adapters, `nacson-proto`, `nacson-oracle`, `nacson-core`, `nacson-vcs-pty`, `nacson-ssh`, plus unmodified local Python `/home/nacfson/.hermes/hermes-agent` as the external reference oracle.
 
 **Spec:** `docs/superpowers/specs/2026-12-25-nac-son-ade-design.md`
 
@@ -23,6 +23,8 @@
 - `BotSession` turns execute via user-authenticated `AgentProviderDriver` instances (`acp`, `claude stream-json`, `codex app-server`), permitting `ReadOnlyCommandGuard` host inspection while requiring `EditorSessionBridge` worktree spawns for any write or build.
 
 - Built-in pure-Rust default channels (`Discord`, `Telegram`, `Slack`, `Matrix`, `Email`, `HTTP Webhooks`) activate automatically from existing `~/.hermes` tokens with zero connector settings UI, zero `~/.hermes/plugins` loader, and zero Python/Node sidecars.
+
+- Anthropic Python-to-Rust shadow-oracle verification applies to every gateway task: unmodified `/home/nacfson/.hermes/hermes-agent` serves as the live Python reference oracle; nondeterministic LLM turns and clocks run once and replay identically (`DeterministicReplayEnv`) to both Python and Rust; divergences emit privacy-preserving structural `DiffFingerprint` (`cluster_hash`) records with zero raw prompts or secrets; oracle vectors are `blake3`-locked via `scripts/verify-oracle-integrity.sh`; primary cutover requires `0` fingerprint clusters under `nacsond --shadow-hermes-oracle`.
 
 ## Review Focus
 
@@ -48,7 +50,19 @@
 
 - `crates/nacson-gateway/src/{streaming.rs,channels.rs}`: Four-invariant `DraftStreamTracker` and pure-Rust default channel adapters (`Discord`, `Telegram`, `Slack`, `Matrix`, `Email`, `HTTP Webhooks`) auto-wired from `~/.hermes`.
 
-- `crates/nacson-daemon/src/lib.rs` & `crates/nacson-gpui/src/inspector.rs`: Wire `GatewayRuntime` into `nacsond` startup and surface live `host_rendezvous`, `gateway.sock`, `bot_relay`, and active channel status in `nacson-gpui`.
+- `crates/nacson-daemon/src/lib.rs` & `crates/nacson-gpui/src/inspector.rs`: Wire `GatewayRuntime` and `--shadow-hermes-oracle` into `nacsond` startup and surface live `host_rendezvous`, `gateway.sock`, `bot_relay`, and active channel status in `nacson-gpui`.
+
+- `crates/nacson-gateway/src/shadow_oracle.rs` & `scripts/verify-hermes-shadow-oracle.py`: Bidirectional Python-oracle vs Rust differential verifier, 1,000-stream `proptest` streaming fuzzer, privacy-preserving `DiffFingerprint` aggregator, and `--self-test` negative-control suite.
+
+## Upstream `hermes-agent` (Python) -> Rust Migration Parity Matrix
+
+| Upstream `/home/nacfson/.hermes/hermes-agent` module & test oracle | Target Rust module | Exact wire schema, timing budgets & differential oracle gate |
+|---|---|---|
+| `gateway/control_socket.py`, `gateway/control_resolve.py`, `apps/shared/src/node/control-socket.vectors.json` (`test_control_socket_vectors.py`, `test_control_socket_peer_security.py`) | `crates/nacson-gateway/src/control_sock.rs` | `CONTROL_PROTOCOL_VERSION = 1`, `_MAX_UNIX_PATH = 100`, `_MAX_REQUEST_BYTES = 64 * 1024`, `_MAX_RESPONSE_BYTES = 512 * 1024`, `_DEFAULT_CLIENT_TIMEOUT = 2.0s`, `_home_hash = sha256(normcase(resolve(home)))[..16]`, `$XDG_RUNTIME_DIR/hermes-gw-<hash>/control.sock` (`0700`) + `gateway.sock.path` fallback, `SO_PEERCRED` same-UID check, `.hermes-update-in-progress` grace fence, single-`\n`-terminated JSON reply, and 100% pass across all `ticket:*`, `envelope:*`, `resolve:*`, and `legacy:*` JSON vectors. |
+| `gateway/host_rendezvous.py` & `gateway/status.py` (`test_host_rendezvous.py`) | `crates/nacson-gateway/src/rendezvous.rs` | `HOST_PROTOCOL_VERSION = 1`, `HOST_IDENTITY_PATH = "/api/host/identity"`, `PROBE_TIMEOUT_S = 2.0s`, `$HERMES_GATEWAY_LOCK_DIR` else `$XDG_STATE_HOME/hermes/gateway-locks`, `ROLE_GATEWAY = "gateway"`, exact `HostRecord` camelCase keys (`role`, `home`, `pid`, `createTime`, `startTime`, `bootEpoch`, `host`, `port`, `protocolVersion`, `tokenFingerprint`, `profiles`, `updatedAt`), and `gateway_state.json` fields (`pid`, `kind: "hermes-gateway"`, `start_time`, `hermes_home`, `gateway_state`, `platforms`, `session_store`, `updated_at`, `code_sha`, `code_version`, `parked_profiles`, `served_profiles`). |
+| `bots/relay.py` & `apps/desktop/src/plugins/hermes-bots/relay.ts` (`test_bot_relay.py`, `relay.test.ts`) | `crates/nacson-gateway/src/bot_relay.rs` | `<root>/bot_relay/{roster.json, outbox/, claimed/, replies/, locks/}`, handle regex `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`, `ROSTER_FRESH_SECONDS = 600` (`runtime_offline` fail-fast), `RELAY_ROSTER_INTERVAL_MS = 60_000`, `RELAY_DRAIN_INTERVAL_MS = 30_000`, `RELAY_PUSH_DEBOUNCE_MS = 250`, `RELAY_FOLLOW_UP_MIN_MS = 2_000`..`10_000`, `DEFAULT_ENVELOPE_TTL_SECONDS = 900` (`queued_expired`), `TURN_WAIT_SECONDS_FALLBACK = 120`, `TURN_ATTEMPT_TIMEOUT_SECONDS = 600`, `TURN_MAX_ATTEMPTS = 2`, `DESKTOP_DELIVER_SETTLEMENT_MARGIN_SECONDS = 180`, `STALE_AFTER_SECONDS = 21_600`, `drainRerun` monotone burst flag, and preserving prior peer rosters across transient poll failures. |
+| `gateway/run_busy.py`, `gateway/platforms/base.py`, `gateway/session_identity.py` (`test_session_busy_controls.py`) | `crates/nacson-gateway/src/bot_runner.rs` | First-seam `RoutingIdentity` canonicalization (dropping unserved multiplexed profile routes with one `WARNING`, never routing to `agent:main`), plus two-guard inline bypass for `/stop`, `/new`, `/queue`, `/status`, `/approve`, `/deny` bypassing both adapter `_pending_messages` and runner busy queues. |
+| `gateway/stream_consumer.py` (`test_stream_final_contract.py`) | `crates/nacson-gateway/src/streaming.rs` | Prefix-stable cumulative draft frames (`frame[n]` is strict string prefix of `frame[n+1]`), consumer-declared `finish(final_text)` carrying post-stream footers (`delivered_final_matches(final_text) == true`), `_interim_send = true` bypassing seal-interception at both egress doors, `edit_message` reconciliation over duplicate `send()`, and `HX017` `INFO+` log PII/secret redaction. |
 
 ---
 
@@ -172,6 +186,14 @@ mod tests {
         assert_eq!(resp["protocolVersion"], 1);
         srv.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn control_socket_replays_100_percent_of_upstream_hermes_json_vectors_with_zero_diff_fingerprints() {
+        // Loads frozen copy of apps/shared/src/node/control-socket.vectors.json (ticket:*, envelope:*, resolve:*, legacy:*)
+        // and verifies single-newline framing, wildcard tokens ($TICKET, $INSTALL_SHA, $VERBS), SO_PEERCRED UID guard,
+        // and 0 structural DiffFingerprints against live Python GatewayControlServer oracle.
+        verify_all_upstream_control_socket_vectors_against_python_oracle().await;
+    }
 }
 ```
 
@@ -226,8 +248,14 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn headless_bot_relay_syncs_union_roster_and_delivers_cross_host_envelope_and_reply() {
-        verify_two_host_bot_relay_roundtrip_without_gpui_client().await;
+    async fn headless_bot_relay_matches_python_relay_oracle_across_ttl_stale_roster_and_drain_rerun() {
+        // Replays deterministic clock tapes through Python bots.relay and Rust HeadlessBotRelayRouter:
+        // 1. Fresh roster (< 600s) cross-host delivery + reply wakeup with 0 GUI windows.
+        // 2. Stale roster (> 600s) -> runtime_offline fail-fast refusal.
+        // 3. Expired envelope (> 900s) -> queued_expired refusal.
+        // 4. Mid-drain bot_relay.outbox.pending signal -> drainRerun immediate second pass.
+        // 5. Transient peer fetch error never wipes cached peer roster (relay.test.ts invariant).
+        verify_bot_relay_oracle_tapes_zero_diff_fingerprints().await;
     }
 }
 ```
@@ -373,6 +401,14 @@ mod tests {
             text: "Hello```rust\nfn main() {}\n```\nDone.".into(),
         });
     }
+
+    #[test]
+    fn proptest_1000_single_stream_tapes_match_python_gateway_stream_consumer_and_redact_hx017_logs() {
+        // Feeds 1,000 generated token tapes (multi-byte emoji/Hangul splits, code fences, interim commentary,
+        // verifier footers, queued follow-ups, and canary secret tokens) identically into Python
+        // GatewayStreamConsumer and Rust DraftStreamTracker; asserts 0 DiffFingerprints and 0 canary bytes in INFO+ logs.
+        verify_1000_stream_tapes_against_python_stream_consumer_oracle();
+    }
 }
 ```
 
@@ -448,11 +484,79 @@ Mount `/api/host/identity` (`Cache-Control: no-store`) and `bot_relay.*` RPCs on
 
 Run: `PATH="$HOME/.cargo/bin:$PATH" cargo test --workspace && PATH="$HOME/.cargo/bin:$PATH" cargo build --bins`
 
-Expected: PASS across all 7 crates (`nacson-proto`, `nacson-core`, `nacson-vcs-pty`, `nacson-ssh`, `nacson-gateway`, `nacson-daemon`, `nacson-gpui`), producing `nacsond` and `nacson` with zero warnings.
+Expected: PASS across all 8 crates (`nacson-proto`, `nacson-oracle`, `nacson-core`, `nacson-vcs-pty`, `nacson-ssh`, `nacson-gateway`, `nacson-daemon`, `nacson-gpui`), producing `nacsond` and `nacson` with zero warnings.
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add Cargo.toml Cargo.lock crates/nacson-daemon crates/nacson-gpui crates/nacson-gateway
 git commit -m "feat(nac-son): integrate unmodified-Hermes gateway and cross-server Orca bot coordination"
+```
+
+---
+
+### Task 7: Three-Loop Python-to-Rust Shadow-Oracle Verifier (`nacsond --shadow-hermes-oracle` & `scripts/verify-hermes-shadow-oracle.py`)
+
+**Files:**
+
+- Create: `crates/nacson-gateway/src/shadow_oracle.rs`
+
+- Create: `scripts/verify-hermes-shadow-oracle.py`
+
+- Modify: `crates/nacson-daemon/src/main.rs` (add `--shadow-hermes-oracle` and `--shadow-report`)
+
+- Modify: `docs/superpowers/verification/regression-rules.md`
+
+**Interfaces:**
+
+- Consumes: `nacson_gateway::*`, `nacson_oracle::{DeterministicReplayEnv, DiffFingerprint, fingerprint_structural_diff}`, unmodified Python `/home/nacfson/.hermes/hermes-agent` (`gateway.control_socket`, `gateway.host_rendezvous`, `gateway.stream_consumer`, `gateway.session_identity`, `bots.relay`).
+
+- Produces:
+  - **Inner Sandbox Oracle Loop (`scripts/verify-hermes-shadow-oracle.py`)**: Bidirectional cross-language test harness in isolated temp `HERMES_HOME` and `HERMES_GATEWAY_LOCK_DIR` directories:
+    1. Python `hermes_cli.gateway_client.private_control_query` + `HostRecord.from_json` against live Rust `nacsond`.
+    2. Rust `nacson-gateway` client attaching (`AttachedExistingOwner`) to a live Python `GatewayControlServer`, then assuming primary ownership after Python exits.
+    3. Cross-language `bot_relay` outbox -> Rust router -> Python reply waiter round-trip.
+    4. Single-stream replay of synthetic + fuzzed turn tapes (Unicode/emoji/Hangul splits, JSON control-char escapes, `/approve` inline bypass) reporting only clustered `DiffFingerprint` hashes.
+  - **Outer Live Shadow-Oracle Loop (`nacsond --shadow-hermes-oracle --shadow-report <jsonl>`)**: Read-only pre-cutover shadow tap running alongside live unmodified Python `hermes gateway`, replaying single-captured inputs and token streams in an isolated scratch sandbox with zero outbound channel sends, and gating primary cutover on `0` divergent `cluster_hash` records.
+  - **Anti-Shortcut & Memory Loop Gate**: `--self-test` seeding 5 known bugs (tampered `oracle-manifest.blake3`, `protocolVersion` mismatch, non-prefix draft mutation, multi-byte UTF-8 boundary split corruption, and `601s` stale `roster.json`), asserting all 5 produce distinct `cluster_hash` failures, and verifying `git -C /home/nacfson/.hermes/hermes-agent status --porcelain` is clean.
+
+- [ ] **Step 1: Write failing shadow-oracle single-stream replay and privacy-redaction tests in `crates/nacson-gateway/src/shadow_oracle.rs`**
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shadow_oracle_replays_single_model_tape_against_python_hermes_with_zero_fingerprints_and_zero_raw_leaks() {
+        let report = ShadowOracleRunner::run_isolated_corpus_against_python_hermes(
+            std::path::Path::new("/home/nacfson/.hermes/hermes-agent"),
+        ).await.unwrap();
+        assert_eq!(report.total_divergent_clusters, 0, "clusters: {:?}", report.clusters);
+        assert!(!report.serialized_log().contains("CANARY_PRIVATE_PROMPT"));
+    }
+}
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `PATH="$HOME/.cargo/bin:$PATH" cargo test -p nacson-gateway shadow_oracle`
+
+Expected: FAIL.
+
+- [ ] **Step 3: Implement `shadow_oracle.rs`, `--shadow-hermes-oracle` CLI mode, and `scripts/verify-hermes-shadow-oracle.py`**
+
+Isolate all Python oracle invocations via `HERMES_HOME=<tempdir>` and `HERMES_GATEWAY_LOCK_DIR=<tempdir>` so live `~/.hermes` state is never mutated, emit `DiffFingerprint` JSONL entries with zero raw user text, and seal frozen vectors with `scripts/verify-oracle-integrity.sh --seal`.
+
+- [ ] **Step 4: Run 5-bug negative-control `--self-test`, full bidirectional Python-Rust oracle suite, and upstream cleanliness audit**
+
+Run: `python3 scripts/verify-hermes-shadow-oracle.py --self-test && python3 scripts/verify-hermes-shadow-oracle.py && bash scripts/verify-oracle-integrity.sh --check && test -z "$(git -C /home/nacfson/.hermes/hermes-agent status --porcelain)"`
+
+Expected: `SELF_TEST_CAUGHT_5_OF_5_SEEDED_BUGS`, `HERMES_SHADOW_DIFF_CLUSTERS=0`, `ORACLE_MANIFEST_OK`, and exit code `0` (upstream `hermes-agent` completely unmodified).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/nacson-gateway/src/shadow_oracle.rs crates/nacson-daemon/src/main.rs scripts/verify-hermes-shadow-oracle.py docs/superpowers/verification
+git commit -m "test(gateway): add Anthropic-style three-loop Python shadow-oracle and structural fingerprint verifier"
 ```

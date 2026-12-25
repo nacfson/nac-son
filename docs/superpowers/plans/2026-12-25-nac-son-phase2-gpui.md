@@ -50,6 +50,15 @@
 
 - `crates/nacson-gpui/src/{workspace.rs,main.rs}`: Seamless three-pane default split, two-pane focused toggle, `Ctrl+K` command palette, and pop-out `gpui::Window` manager (`nacson` binary).
 
+## Upstream `t3code` Client-Runtime -> `nacson-gpui` Migration Parity Matrix
+
+| Upstream `pingdotgg/t3code` module | Target `nacson-gpui` module | UI & behavioral verification gate |
+|---|---|---|
+| `packages/client-runtime/src/environmentsMap.ts` & `connection/` | `crates/nacson-gpui/src/{client.rs,sidebar.rs}` | `staleWhileRevalidate` multi-server sidebar renders local `nacsond.sock` catalog snapshot in frame 1 before remote SSH round-trips; disconnected SSH hosts transition cleanly to `Read-Only Cache` and reject writes via `RpcError::EnvironmentOffline`. |
+| Beta thread shelves & `packages/client-runtime/src/sideThread.ts` | `crates/nacson-gpui/src/{sidebar.rs,workspace.rs}` | Deterministic `Pinned`, **Needs You** (`ActiveNeedsAttention`), quiet collapsed-by-default **Working** shelf (auto-promoting only on completion, failure, or gate), `Settled`, and independent pop-out `gpui::Window` instances sharing `Arc<LocalDaemonClient>`. |
+| `packages/client-runtime/src/threadReference.ts` & `composerThreadItems.ts` | `crates/nacson-gpui/src/timeline.rs` | `@` composer resolves `@thread` and `@bot` across all environments, emits `{ version: 1, source: { environment_id }, records }` context chips, and prefers linked PR URLs when copying a thread with an active PR. |
+| `packages/client-runtime/src/diffFileOrder.ts` & `reviewDiffReuse.ts` | `crates/nacson-gpui/src/inspector.rs` | Deterministic changed-file ordering, side-by-side and unified hunk alignment, per-hunk stage/unstage, and lazy on-click `ExpandFilePatch` fetch for files exceeding `256 KiB`. |
+
 ---
 
 ### Task 1: Author `DESIGN.md` & `OpenCodePlexTheme` (`OpenCode Mono` + `IBM Plex` Series)
@@ -441,4 +450,63 @@ Expected: PASS across all crates and produces `target/debug/nacson`.
 ```bash
 git add Cargo.toml Cargo.lock crates/nacson-gpui
 git commit -m "feat(gpui): wire three-pane OpenCode Mono workspace, Ctrl+K palette, and pop-out windows"
+```
+
+---
+
+### Task 7: Single-Stream UI Event-Tape Oracle Replay & Zero-Direct-Network Dependency Gate
+
+**Files:**
+
+- Create: `tests/oracle_corpus/gpui_event_tapes.json`
+
+- Create: `crates/nacson-gpui/tests/client_runtime_oracle.rs`
+
+- Create: `scripts/verify-gpui-parity.sh`
+
+**Interfaces:**
+
+- Consumes: `nacson_gpui::*`, `nacson_oracle::{DeterministicReplayEnv, fingerprint_structural_diff}`.
+
+- Produces:
+  - Frozen `tests/oracle_corpus/gpui_event_tapes.json` replaying multi-server `t3code` client-runtime sequences (`staleWhileRevalidate` initial catalog paint, socket drop + duplicate `SeqCursor` replay, `zotDebian` offline fail-fast write rollback, quiet `Working` -> `Needs You` promotion, `@thread` `{ version: 1, source: { environment_id }, records }` chip serialization, and Hangul/emoji `IBM Plex` width/truncation boundaries).
+  - `scripts/verify-gpui-parity.sh` checking `cargo tree -p nacson-gpui --edges normal` (must contain zero `nacson-ssh`, `reqwest`, or `rusqlite` dependencies so `nacson-gpui` talks strictly over `nacsond.sock`), running `--self-test` negative controls, and verifying `oracle-manifest.blake3`.
+
+- [ ] **Step 1: Write failing single-stream UI event-tape replay test in `crates/nacson-gpui/tests/client_runtime_oracle.rs`**
+
+```rust
+#[tokio::test]
+async fn gpui_state_controllers_match_t3code_client_runtime_oracle_tapes_with_zero_diff_fingerprints() {
+    let doc: serde_json::Value = serde_json::from_str(
+        include_str!("../../../tests/oracle_corpus/gpui_event_tapes.json")
+    ).unwrap();
+    for tape in doc["tapes"].as_array().unwrap() {
+        let state_json = replay_gpui_controller_tape(tape).await;
+        let diffs = nacson_oracle::fingerprint_structural_diff("gpui_tape", &tape["expected_state"], &state_json);
+        assert!(diffs.is_empty(), "UI state drift fingerprints: {:?}", diffs);
+    }
+}
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `PATH="$HOME/.cargo/bin:$PATH" cargo test -p nacson-gpui --test client_runtime_oracle`
+
+Expected: FAIL.
+
+- [ ] **Step 3: Author `gpui_event_tapes.json`, `scripts/verify-gpui-parity.sh`, and seal `oracle-manifest.blake3`**
+
+Include `cargo tree -p nacson-gpui --edges normal` boundary verification rejecting any direct SSH, HTTP client, or SQLite linkage in `nacson-gpui`, and seal `gpui_event_tapes.json` via `scripts/verify-oracle-integrity.sh --seal`.
+
+- [ ] **Step 4: Run negative-control `--self-test`, deterministic tape replay, and dependency boundary check**
+
+Run: `bash scripts/verify-gpui-parity.sh --self-test && bash scripts/verify-gpui-parity.sh`
+
+Expected: `GPUI_BOUNDARY_CLEAN`, `GPUI_DIFF_CLUSTERS=0`, and `ORACLE_MANIFEST_OK`.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add tests/oracle_corpus/gpui_event_tapes.json crates/nacson-gpui/tests/client_runtime_oracle.rs scripts/verify-gpui-parity.sh docs/superpowers/verification
+git commit -m "test(gpui): add deterministic UI event-tape oracle replay and zero-network boundary gate"
 ```

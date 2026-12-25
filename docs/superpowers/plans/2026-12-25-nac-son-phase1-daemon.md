@@ -6,7 +6,7 @@
 
 **Architecture:** Five permissive Rust crates (`nacson-proto`, `nacson-core`, `nacson-vcs-pty`, `nacson-ssh`, `nacson-daemon`) compile into one `nacsond` binary per machine. Each host's `nacsond` is the sole SQLite WAL writer for its own threads, pre-builds immutable `postcard`, JSON, `zstd`, and `gzip` RAM snapshots tagged with `blake3` `ETag` values on every state commit, serves local clients over `~/.local/state/nacson/nacsond.sock`, and mirrors remote `512`-byte `ThreadSummary` rows over OpenSSH `-L` loopback tunnels and `PeerLinks`.
 
-**Tech Stack:** Rust 2024 edition (`PATH="$HOME/.cargo/bin:$PATH"`), `tokio`, `axum`, `serde`, `postcard`, `serde_json`, `rusqlite` (bundled SQLite WAL), `arc-swap`, `blake3`, `zstd`, `flate2`, `bytes`, `gix` (`gitoxide`), `portable-pty`, `agent-client-protocol`.
+**Tech Stack:** Rust 2024 edition (`PATH="$HOME/.cargo/bin:$PATH"`), `tokio`, `axum`, `serde`, `postcard`, `serde_json`, `rusqlite` (bundled SQLite WAL), `arc-swap`, `blake3`, `zstd`, `flate2`, `bytes`, `gix` (`gitoxide`), `portable-pty`, `agent-client-protocol`, `proptest`.
 
 **Spec:** `docs/superpowers/specs/2026-12-25-nac-son-ade-design.md`
 
@@ -26,6 +26,8 @@
 
 - Phase 1 SSH binary bootstrap targets `linux-x86_64` (`uname -sm` probe, self-uploading `std::env::current_exe()`); offline SSH environments serve cached reads and fail fast on writes (`RpcError::EnvironmentOffline`).
 
+- Anthropic-style migration verification gates apply to every task: frozen oracle scripts and `tests/oracle_corpus/**` are hash-locked in `docs/superpowers/verification/oracle-manifest.blake3` (implementers must never weaken oracle assertions); nondeterministic streams use single-tape replay (`DeterministicReplayEnv`); discrepancies emit privacy-preserving structural `DiffFingerprint` clusters with zero raw secret, hostname, or prompt text logged.
+
 ## Review Focus
 
 - Recycled remote PID in `.launch.lock` after reboot or PID wrap must be detected via `(boot_id, /proc/<pid>/stat starttime)` and reclaimed rather than treated as live (pinned in Task 6).
@@ -44,6 +46,8 @@
 
 - `crates/nacson-proto/src/{lib.rs,ids.rs,thread.rs,wire.rs}`: Branded IDs, `ThreadKind`, `DriverKind`, `ShelfBucket`, `Provenance`, `WorkerMail`, bounded `ThreadSummary`, `TimelinePage`, `DiffFileEntry`, and `RpcCommand`/`RpcResponse`/`RpcError`.
 
+- `crates/nacson-oracle/src/{lib.rs,replay.rs,fingerprint.rs,manifest.rs}` & `docs/superpowers/verification/{oracle-manifest.blake3,regression-rules.md}`: Deterministic single-stream replay clock/ID seeds, privacy-preserving structural `DiffFingerprint` + `cluster_hash` engine, frozen oracle manifest verifier (`scripts/verify-oracle-integrity.sh`), and persistent regression rule ledger.
+
 - `crates/nacson-core/src/{lib.rs,shelf.rs,snapshot.rs,store.rs}`: Deterministic `ShelfBucket` and `BotGroupRoom` reducer rules, `PrebuiltPayload` (`postcard` + JSON + `zstd` + `gzip` + `blake3` `ETag`), and SQLite WAL `StateStore` publishing `ArcSwap` snapshots and `SeqCursor` deltas.
 
 - `crates/nacson-vcs-pty/src/{lib.rs,worktree.rs,pty.rs,guard.rs,drivers.rs}`: `gitoxide` + `git worktree` manager with `256 KiB` patch cap, Commit/Push/PR actions, `1 MiB` ring-buffered `portable-pty` supervisor with credit pacing, `ReadOnlyCommandGuard`, and pure-Rust `AcpStdioDriver`, `ClaudeStreamJsonDriver`, and `CodexAppServerDriver`.
@@ -52,9 +56,21 @@
 
 - `crates/nacson-daemon/src/{lib.rs,http_routes.rs,unix_rpc.rs,main.rs}`: `nacsond` binary wiring `0600` Unix socket `postcard` RPC, `127.0.0.1` `axum` conditional-caching HTTP/WebSocket endpoints, and two-node integration tests.
 
+- `scripts/verify-t3code-parity.sh` & `crates/nacson-ssh/tests/t3code_parity_vectors.rs`: Rerunnable `t3code` migration parity harness replaying upstream `packages/ssh` and `PeerLinks` fixtures, live zero-Node process audits, loopback OpenSSH `-L` suspend/resume probes, and negative-control mutation checks.
+
+## Upstream `t3code` (`commit 1c9f390`) -> Rust Migration Parity Matrix
+
+| Upstream `pingdotgg/t3code` module & test suite | Target Rust module | Exact invariants & constants required for parity |
+|---|---|---|
+| `packages/ssh/src/config.ts` & `config.test.ts` | `crates/nacson-ssh/src/ssh_config.rs` | OpenSSH `readconf` / `misc.c` `argv_split()` rules: optional `=` after keyword (`Host=equalsbox`), single/double quotes, escapes `\\`, `\"`, `\'`, unquoted `\ `, `#` comments only at token start, `Include` globs (`config.d/*.conf`, `teams/*/*.conf`), `0o000` unreadable directory tolerance, `[host]:port` `known_hosts` parsing, and skipping `\|1\|` hashed entries. |
+| `packages/ssh/src/command.ts` & `command.test.ts` | `crates/nacson-ssh/src/ssh_config.rs`, `bootstrap.rs` | Direct `ssh` exec (never shell-tokenized), `ssh -G <alias>` first-key-wins resolution (`parseSshConfigOutput`), `DEFAULT_SSH_COMMAND_TIMEOUT_MS = 60_000`, `MAX_SSH_ERROR_OUTPUT_LENGTH = 4_000` keeping stderr/stdout tail (`keepErrorOutputTail`) where the final failure cause sits. |
+| `packages/ssh/src/tunnel.ts` & `tunnel.test.ts` | `crates/nacson-ssh/src/bootstrap.rs`, `tunnel.rs` | `DEFAULT_REMOTE_PORT = 3773`, `REMOTE_PORT_SCAN_WINDOW = 200`, `SSH_READY_TIMEOUT_MS = 20_000`, `SSH_READY_PROBE_TIMEOUT_MS = 1_000`, `SSH_TUNNEL_READY_PROBE_TIMEOUT_MS = 5_000`, `SSH_TUNNEL_FORWARD_PROBE_INTERVAL_MS = 100`, `TUNNEL_SHUTDOWN_TIMEOUT_MS = 2_000`, `TUNNEL_STDERR_TAIL_CHARS = 16_384`, `REMOTE_REUSE_READY_TIMEOUT_MS = 2_000`, `REMOTE_PID_EXIT_WAIT_MS = 2_000`, `.launch.lock` `(pid, boot_id, proc_start_ticks)` + dangling-symlink recovery, `server-runtime.json` reuse across aliases sharing one host, and `-o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -n -N -L`. |
+| `apps/server/src/peer/PeerLinks.ts`, `RemoteDelegation.ts`, `linkedSnapshotHash.ts` (`*.test.ts`) | `crates/nacson-ssh/src/catalog.rs` | `probeTimeout` (`3s` loopback `127.0.0.1`/`::1`, `10s` tailnet/remote waking host), `LIST_PROBE_TIMEOUT = 3s`, single-use 256-bit pairing token redemption, `blake3` `ETag` snapshot hash verification (catching divergent history windows even when `SeqCursor` values match, replacing `linkedSnapshotHash.ts`), `RemoteDelegation` direct server-to-server thread execution, and fail-fast `RpcError::EnvironmentOffline` on disconnected SSH writes. |
+| `packages/client-runtime/src/acpAgents.ts`, `acpSessions.ts`, `threadReference.ts`, `worktreeSetup.ts` | `crates/nacson-vcs-pty/src/{drivers.rs,worktree.rs}`, `crates/nacson-proto/src/wire.rs` | Native Rust `AcpStdioDriver` (`agy acp`, `opencode acp`, binary `acpRegistry` entries) plus native `ClaudeStreamJsonDriver` and `CodexAppServerDriver` replacing `@zed-industries/*-acp` Node wrappers; `@thread` context clipboard/composer envelope `{ version: 1, source: { environment_id }, records }`. |
+
 ---
 
-### Task 1: Workspace Scaffold & `nacson-proto` Wire Model
+### Task 1: Workspace Scaffold, `nacson-proto` Wire Model & `nacson-oracle` Verification Foundation
 
 **Files:**
 
@@ -62,24 +78,31 @@
 
 - Create: `crates/nacson-proto/Cargo.toml`
 
-- Create: `crates/nacson-proto/src/lib.rs`
+- Create: `crates/nacson-proto/src/{lib.rs,ids.rs,thread.rs,wire.rs}`
 
-- Create: `crates/nacson-proto/src/ids.rs`
+- Create: `crates/nacson-oracle/Cargo.toml`
 
-- Create: `crates/nacson-proto/src/thread.rs`
+- Create: `crates/nacson-oracle/src/{lib.rs,replay.rs,fingerprint.rs,manifest.rs}`
 
-- Create: `crates/nacson-proto/src/wire.rs`
+- Create: `scripts/verify-oracle-integrity.sh`
+
+- Create: `docs/superpowers/verification/regression-rules.md`
 
 **Interfaces:**
 
-- Consumes: None (foundation crate).
+- Consumes: None (foundation crates).
 
 - Produces:
   - Branded IDs (`Serialize, Deserialize, Clone, PartialEq, Eq, Hash`): `NodeId`, `EnvironmentId` (`EnvironmentId::local()`), `ProjectId`, `ThreadId`, `RunId`, `DispatchId`, `SeqCursor(pub u64)`, `Etag(pub String)`, `GlobalThreadRef { pub environment_id: EnvironmentId, pub thread_id: ThreadId }`.
   - Constants: `MAX_SUMMARY_WIRE_BYTES: usize = 512`, `MAX_EVENTS_PER_PAGE: usize = 100`, `MAX_INLINE_PATCH_BYTES: usize = 256 * 1024`, `PTY_RING_BUFFER_BYTES: usize = 1024 * 1024`, `DEFAULT_HANDOFF_AT_TOKENS: u64 = 120_000`.
-  - Types: `DriverKind`, `ThreadKind`, `ThreadKindTag`, `ShelfBucket`, `Provenance`, `TriggerSource`, `WorkerMail`, `ThreadSummary` (`pub fn to_bounded_postcard(&self) -> Result<Vec<u8>, ProtoError>`), `TimelineEvent`, `TimelineEventBody`, `TimelinePage`, `DiffFileEntry`, `RpcCommand`, `RpcResponse`, `RpcError`.
+  - Wire types: `DriverKind`, `ThreadKind`, `ThreadKindTag`, `ShelfBucket`, `Provenance`, `TriggerSource`, `WorkerMail`, `ThreadSummary` (`pub fn to_bounded_postcard(&self) -> Result<Vec<u8>, ProtoError>`), `TimelineEvent`, `TimelineEventBody`, `TimelinePage`, `DiffFileEntry`, `RpcCommand`, `RpcResponse`, `RpcError`.
+  - Oracle verification primitives (`nacson_oracle`):
+    - `DeterministicReplayEnv { pub fixed_epoch_ms: i64, pub id_seed: u64 }` (`next_deterministic_id(&mut self, prefix: &str) -> String`)
+    - `DiffFingerprint { pub stage: String, pub json_pointer: String, pub expected_type: String, pub actual_type: String, pub expected_byte_len: usize, pub actual_byte_len: usize, pub first_diff_byte_offset: usize, pub cluster_hash: String }`
+    - `fingerprint_structural_diff(stage: &str, oracle: &serde_json::Value, candidate: &serde_json::Value) -> Vec<DiffFingerprint>` (redacts all raw string contents while pinpointing exact JSON path and byte offset)
+    - `verify_oracle_manifest(manifest_path: &Path, root: &Path) -> Result<(), ManifestError>`
 
-- [ ] **Step 1: Write failing wire-bound and round-trip tests in `crates/nacson-proto/src/wire.rs`**
+- [ ] **Step 1: Write failing wire-bound, structural-fingerprint privacy, and manifest tamper tests**
 
 ```rust
 #[cfg(test)]
@@ -103,33 +126,44 @@ mod tests {
         );
         let bytes = summary.to_bounded_postcard().unwrap();
         assert!(bytes.len() <= MAX_SUMMARY_WIRE_BYTES);
-        let decoded: ThreadSummary = postcard::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.bucket, ShelfBucket::ActiveNeedsAttention);
+    }
+
+    #[test]
+    fn structural_diff_fingerprint_pinpoints_offset_and_never_leaks_secret_values() {
+        let oracle = serde_json::json!({"user": {"token": "sk-live-SUPER-SECRET-1234", "ok": true}});
+        let cand   = serde_json::json!({"user": {"token": "sk-live-SUPER-WRONG-9999", "ok": true}});
+        let diffs = nacson_oracle::fingerprint_structural_diff("auth_parse", &oracle, &cand);
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].json_pointer, "/user/token");
+        assert_eq!(diffs[0].first_diff_byte_offset, 14);
+        let serialized = serde_json::to_string(&diffs).unwrap();
+        assert!(!serialized.contains("SUPER-SECRET"));
+        assert!(!serialized.contains("SUPER-WRONG"));
     }
 }
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `PATH="$HOME/.cargo/bin:$PATH" cargo test -p nacson-proto`
+Run: `PATH="$HOME/.cargo/bin:$PATH" cargo test -p nacson-proto -p nacson-oracle`
 
-Expected: FAIL (workspace and `nacson-proto` modules do not exist yet).
+Expected: FAIL (workspace and crates do not exist yet).
 
-- [ ] **Step 3: Create workspace `Cargo.toml` and implement `nacson-proto` modules**
+- [ ] **Step 3: Implement `nacson-proto`, `nacson-oracle`, `scripts/verify-oracle-integrity.sh`, and `regression-rules.md`**
 
-Define `ThreadSummary::new_bounded` to clamp UTF-8 title char boundaries so `to_bounded_postcard()` guarantees `<= 512` bytes, and include `RpcError::EnvironmentOffline { environment_id: EnvironmentId }` for disconnected SSH hosts.
+Implement `ThreadSummary::new_bounded`, `fingerprint_structural_diff` (`cluster_hash = blake3(stage + json_pointer + expected_type + actual_type + first_diff_bucket)`), and `scripts/verify-oracle-integrity.sh` (`--seal`, `--check`, and `--self-test` verifying that mutating 1 byte of a frozen corpus vector causes a non-zero exit).
 
-- [ ] **Step 4: Run test to verify it passes**
+- [ ] **Step 4: Run unit tests and `--self-test` oracle tamper gate**
 
-Run: `PATH="$HOME/.cargo/bin:$PATH" cargo test -p nacson-proto`
+Run: `PATH="$HOME/.cargo/bin:$PATH" cargo test -p nacson-proto -p nacson-oracle && bash scripts/verify-oracle-integrity.sh --self-test`
 
-Expected: PASS.
+Expected: PASS and `ORACLE_TAMPER_SELF_TEST_OK`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add Cargo.toml Cargo.lock crates/nacson-proto
-git commit -m "feat(proto): define branded IDs, unified thread types, and bounded wire frames"
+git add Cargo.toml Cargo.lock crates/nacson-proto crates/nacson-oracle scripts/verify-oracle-integrity.sh docs/superpowers/verification
+git commit -m "feat(proto,oracle): add wire types, structural diff fingerprinter, and frozen oracle manifest gate"
 ```
 
 ---
@@ -459,10 +493,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claude_stream_json_and_codex_app_server_and_acp_parse_mock_stdio_without_node() {
-        verify_mock_claude_stream_json_turn().await;
-        verify_mock_codex_app_server_turn().await;
-        verify_mock_acp_stdio_turn().await;
+    async fn claude_stream_json_and_codex_app_server_and_acp_parse_single_stream_tapes_and_multibyte_splits_without_node() {
+        // Replay frozen single-model-output tapes across arbitrary 1..17 byte pipe chunk splits
+        // containing 4-byte emoji, 3-byte Korean Hangul, and escaped control chars (\u0000..\u001f).
+        verify_single_stream_driver_tape_replay_zero_diff_fingerprints().await;
+        verify_proptest_utf8_and_json_escape_chunk_boundaries().await;
+        verify_spawned_driver_tree_has_zero_node_or_python_pids().await;
     }
 }
 ```
@@ -473,15 +509,15 @@ Run: `PATH="$HOME/.cargo/bin:$PATH" cargo test -p nacson-vcs-pty`
 
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `guard.rs` and `drivers.rs`**
+- [ ] **Step 3: Implement `guard.rs`, `drivers.rs`, and seal `tests/oracle_corpus/driver_tapes/`**
 
-In `guard.rs`, reject `;`, `|`, `&`, `>`, `<`, `` ` ``, `$(`, and newlines before argument splitting, then allowlist `("git", "status" | "log" | "diff" | "show")`, `("rg", _)`, and `("gh", "pr" | "issue" | "run", "view" | "list" | "status" | "checks")` with zero `-X`/`--method` flags; execute approved commands via `Command::new(&argv[0]).args(&argv[1..])` (never `sh -c`). In `drivers.rs`, drive `agent-client-protocol` JSON-RPC (`agy acp`, `opencode acp`), `claude --print --verbose --input-format stream-json --output-format stream-json`, and `codex app-server` directly over `tokio::process::Command` stdio pipes.
+In `guard.rs`, reject `;`, `|`, `&`, `>`, `<`, `` ` ``, `$(`, and newlines before argument splitting, then allowlist `("git", "status" | "log" | "diff" | "show")`, `("rg", _)`, and `("gh", "pr" | "issue" | "run", "view" | "list" | "status" | "checks")` with zero `-X`/`--method` flags; execute approved commands via `Command::new(&argv[0]).args(&argv[1..])` (never `sh -c`). In `drivers.rs`, buffer incomplete UTF-8 sequences cleanly across pipe `read()` calls, drive `agent-client-protocol` JSON-RPC (`agy acp`, `opencode acp`), `claude --print --verbose --input-format stream-json --output-format stream-json`, and `codex app-server` directly over `tokio::process::Command` stdio pipes, and seal the single-stream fixture tapes with `scripts/verify-oracle-integrity.sh --seal`.
 
-- [ ] **Step 4: Run test to verify it passes**
+- [ ] **Step 4: Run unit, `proptest` chunk-fuzz, live installed CLI handshake probe, and oracle integrity check**
 
-Run: `PATH="$HOME/.cargo/bin:$PATH" cargo test -p nacson-vcs-pty`
+Run: `PATH="$HOME/.cargo/bin:$PATH" cargo test -p nacson-vcs-pty && bash scripts/verify-oracle-integrity.sh --check`
 
-Expected: PASS.
+Expected: PASS with `0` `DiffFingerprint` mismatches and `0` `node`/`python` child PIDs.
 
 - [ ] **Step 5: Commit**
 
@@ -686,13 +722,75 @@ Create parent socket directory with `0700` permissions and `chmod 0600` on `nacs
 
 - [ ] **Step 4: Run full Phase 1 workspace tests and binary smoke check**
 
-Run: `PATH="$HOME/.cargo/bin:$PATH" cargo test --workspace && PATH="$HOME/.cargo/bin:$PATH" cargo build --bin nacsond`
+Run: `PATH="$HOME/.cargo/bin:$PATH" cargo test --workspace && PATH="$HOME/.cargo/bin:$PATH" cargo build --bin nacsond && bash scripts/verify-oracle-integrity.sh --check`
 
-Expected: PASS across `nacson-proto`, `nacson-core`, `nacson-vcs-pty`, `nacson-ssh`, and `nacson-daemon`, producing `target/debug/nacsond`.
+Expected: PASS across `nacson-proto`, `nacson-oracle`, `nacson-core`, `nacson-vcs-pty`, `nacson-ssh`, and `nacson-daemon`, producing `target/debug/nacsond`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add Cargo.toml Cargo.lock crates/nacson-daemon
 git commit -m "feat(daemon): ship nacsond Unix socket RPC, ETag/zstd HTTP serving, and two-node sync"
+```
+
+---
+
+### Task 8: `t3code` Reference Oracle Differential Replay, `proptest` OpenSSH Fuzzing & Shadow `~/.ssh/config` Fingerprint Audit
+
+**Files:**
+
+- Create: `tests/oracle_corpus/t3code_ssh_vectors.json`
+
+- Create: `crates/nacson-ssh/tests/t3code_parity_vectors.rs`
+
+- Create: `scripts/verify-t3code-parity.sh`
+
+- Modify: `crates/nacson-daemon/src/main.rs` (add `--shadow-ssh-config-check`)
+
+**Interfaces:**
+
+- Consumes: `nacson_ssh::*`, `nacson_oracle::{DeterministicReplayEnv, DiffFingerprint, fingerprint_structural_diff}`, system `ssh -G` binary as live OpenSSH reference oracle.
+
+- Produces:
+  - Frozen `tests/oracle_corpus/t3code_ssh_vectors.json` extracted from `pingdotgg/t3code@1c9f390` (`config.test.ts` `Host=equalsbox` / `Include` globs / `0o000` blocked dir / `[bastion.example.com]:2222` / `|1|` hashed `known_hosts`; `command.test.ts` `4,000`-char stderr tail preservation; `tunnel.test.ts` multi-alias `server-runtime.json` reuse; `PeerLinks.test.ts` `3s` loopback vs `10s` tailnet `probeTimeout` and single-use token replay refusal; `linkedSnapshotHash` divergent-window `blake3` `ETag` catch).
+  - `nacsond --shadow-ssh-config-check`: read-only shadow comparison between `nacson_ssh::discover_ssh_hosts` and real `ssh -G <alias>` on the workstation's `~/.ssh/config`, printing only structural `DiffFingerprint` counts and `cluster_hash` IDs with zero hostnames, usernames, or key paths emitted.
+  - `scripts/verify-t3code-parity.sh` (`--self-test` seeding 4 known bugs: mutated corpus vector, divergent history window at equal `SeqCursor`, recycled `.launch.lock` PID, and unquoted space in identity path; failing if any seeded bug is missed).
+
+- [ ] **Step 1: Write failing `t3code` corpus differential test and 250-case `proptest` `readconf` fuzzer in `crates/nacson-ssh/tests/t3code_parity_vectors.rs`**
+
+```rust
+#[test]
+fn t3code_ssh_and_peer_link_oracle_vectors_produce_zero_structural_diff_fingerprints() {
+    let vectors: serde_json::Value = serde_json::from_str(
+        include_str!("../../../tests/oracle_corpus/t3code_ssh_vectors.json")
+    ).unwrap();
+    for case in vectors["cases"].as_array().unwrap() {
+        let actual = evaluate_nacson_ssh_case(case);
+        let diffs = nacson_oracle::fingerprint_structural_diff("t3code_ssh", &case["expected"], &actual);
+        assert!(diffs.is_empty(), "divergent cluster hashes: {:?}", diffs);
+    }
+}
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `PATH="$HOME/.cargo/bin:$PATH" cargo test -p nacson-ssh --test t3code_parity_vectors`
+
+Expected: FAIL.
+
+- [ ] **Step 3: Populate `t3code_ssh_vectors.json`, implement `--shadow-ssh-config-check` and `scripts/verify-t3code-parity.sh`, and seal manifest**
+
+Seal `tests/oracle_corpus/t3code_ssh_vectors.json` into `docs/superpowers/verification/oracle-manifest.blake3` (`scripts/verify-oracle-integrity.sh --seal`), wire `proptest` quoting/escaping comparisons against `ssh -G -F <temp_config>`, and log any discovered edge cases in `docs/superpowers/verification/regression-rules.md`.
+
+- [ ] **Step 4: Run negative-control `--self-test`, full differential corpus, and live workstation shadow `~/.ssh/config` audit**
+
+Run: `bash scripts/verify-t3code-parity.sh --self-test && bash scripts/verify-t3code-parity.sh`
+
+Expected: `SELF_TEST_CAUGHT_4_OF_4_SEEDED_BUGS`, `SHADOW_SSH_DIFF_CLUSTERS=0`, and `ORACLE_MANIFEST_OK`.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add tests/oracle_corpus/t3code_ssh_vectors.json crates/nacson-ssh/tests/t3code_parity_vectors.rs crates/nacson-daemon/src/main.rs scripts/verify-t3code-parity.sh docs/superpowers/verification
+git commit -m "test(ssh): add t3code reference oracle replay, proptest readconf fuzzing, and shadow ssh-config audit"
 ```

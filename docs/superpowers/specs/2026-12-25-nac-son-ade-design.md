@@ -135,6 +135,8 @@ The repository uses one Cargo workspace under `/home/nacfson/Projects/nac-son`:
 
 - `crates/nacson-gpui` (`nacson` desktop binary): Pure `gpui` desktop application styled with the `OpenCode Mono` (`opencode.ai/DESIGN.md`) design system and host-installed `IBM Plex` typeface series (`IBM Plex Mono`, `IBM Plex Sans`, `IBM Plex Sans KR`, and `IBM Plex Serif`), rendering the multi-server thread-and-bot sidebar, **Needs You** approval inbox, collapsed **Working** shelf, messenger and agent timeline pane, `gitoxide` side-by-side and unified diff viewer, `alacritty_terminal` PTY dock, one-click Commit, Push, and pull-request toolbar, `Ctrl+K` command palette, and pop-out per-thread GPUI windows.
 
+- `crates/nacson-oracle`: Test-only differential verification crate implementing deterministic single-stream replay clocks, privacy-preserving structural diff fingerprinting, frozen oracle manifest checks, and `proptest` stream generators across `t3code` and `hermes-agent` parity suites.
+
 ### 2. Unified `Thread` and bot-session coordination model
 
 Instead of keeping bot chats in one subsystem and coding worktrees in another, every conversational or execution unit in `nacson-core` is a `Thread` scoped to `(EnvironmentId, ThreadId)`:
@@ -198,6 +200,20 @@ To keep screen opens instantaneous and network egress minimal across local socke
 - **`IBM Plex` typeface hierarchy.** Every UI chrome label, sidebar row, badge, button, tabular metric (`tabular-nums`), `gitoxide` diff line, and `alacritty_terminal` PTY grid cell renders in `IBM Plex Mono` with `IBM Plex Sans KR` CJK fallback at a `12px` minimum floor. Rendered Markdown narrative prose in timeline cards uses `IBM Plex Sans` with `IBM Plex Sans KR` fallback, while specification and `SOUL.md` blockquote callouts use `IBM Plex Serif`, alongside a one-click preference to lock 100% of surfaces to `IBM Plex Mono`.
 
 - **Workspace chrome.** `[Builder call]` The main window opens in a seamless edge-to-edge three-pane split containing the multi-server sidebar, the active `Thread` timeline and `@` composer, and the tabbed `gitoxide` diff, `alacritty_terminal` PTY, and Hermes status inspector, toggleable to a two-pane focused view alongside a `Ctrl+K` command palette and per-thread pop-out `gpui::Window` instances.
+
+### 6. Migration verification architecture
+
+Porting `t3code` TypeScript subsystems and `hermes-agent` Python gateway subsystems into Rust relies on five verification controls adapted from Anthropic's Python-to-Rust Messages API migration so passing unit tests never hide production behavioral drift:
+
+- **Frozen upstream reference oracles.** Unmodified local Python `hermes-agent` modules under `/home/nacfson/.hermes/hermes-agent` and pinned `pingdotgg/t3code` commit `1c9f390` vectors act as external reference oracles. Oracle harnesses and corpus vectors are hash-pinned in `docs/superpowers/verification/oracle-manifest.blake3` and checked before and after every implementation task so coding agents cannot weaken assertions to pass checks.
+
+- **Single-stream deterministic replay.** Because live LLM turns, wall clocks, PIDs, and sockets are nondeterministic, differential harnesses capture one input and model-output event tape under deterministic `Clock` and `IdSeed` traits and replay that identical byte stream simultaneously through the upstream oracle and the Rust candidate.
+
+- **Privacy-preserving structural diff fingerprinting.** Diff harnesses never write raw user prompts, chat messages, `~/.ssh` host details, or `~/.hermes/.env` secrets to disk or stdout. Divergences emit only structural `DiffFingerprint` records carrying stage name, JSON pointer path, value types, UTF-8 byte lengths, first divergent byte offset, and a `blake3` `cluster_hash` grouping failures by root cause.
+
+- **Shadow-oracle pre-cutover execution.** `nacsond` provides read-only `--shadow-ssh-config-check` and `--shadow-hermes-oracle` verification modes that replay local `~/.ssh/config` discovery, `~/.hermes/state.db` queries, `gateway.sock` control frames, `StreamConsumer` draft ticks, and `bot_relay` envelopes against the legacy oracle in an isolated scratch directory with zero outbound sends, gating primary cutover on zero divergent `cluster_hash` entries.
+
+- **Adversarial fuzzing and persistent regression ledger.** `proptest` suites fuzz multi-byte UTF-8, emoji, and Korean Hangul chunk boundaries, JSON control-character escapes, and OpenSSH quoting edge cases absent from static fixtures. Every discovered `cluster_hash` adds a permanent synthetic vector to `tests/oracle_corpus/` and an entry in `docs/superpowers/verification/regression-rules.md`, while reviewers reject input-specific workarounds.
 
 ## Project sizing and phased execution order
 
