@@ -7,6 +7,7 @@ members = [
     "crates/nacson-vcs-pty",
     "crates/nacson-ssh",
     "crates/nacson-daemon",
+    "crates/nacson-gpui",
 ]
 
 [workspace.package]
@@ -21,6 +22,7 @@ blake3 = "1"
 bytes = "1"
 flate2 = "1"
 gix = { version = "0.91", default-features = false, features = ["sha1", "status"] }
+gpui = "0.3.0"
 libc = "0.2"
 portable-pty = "0.9"
 postcard = { version = "1", features = ["alloc"] }
