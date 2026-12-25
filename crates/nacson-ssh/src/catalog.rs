@@ -642,8 +642,20 @@ impl EnvironmentCatalog {
             } => Some((thread_ref.clone(), *before_seq)),
             _ => None,
         };
+        let sent_if_none_match = match &cmd {
+            RpcCommand::GetCatalogConditional { if_none_match }
+            | RpcCommand::GetHistoryPageConditional { if_none_match, .. } => {
+                if_none_match.is_some()
+            }
+            _ => false,
+        };
         let resp = transport.send(env_id, cmd).await?;
         match &resp {
+            RpcResponse::NotModified { .. } if !sent_if_none_match => {
+                return Err(RpcError::Transport(format!(
+                    "unexpected NotModified response for environment {env_id} without If-None-Match"
+                )));
+            }
             RpcResponse::Catalog { summaries, .. } => {
                 if let Some(bad) = summaries
                     .iter()

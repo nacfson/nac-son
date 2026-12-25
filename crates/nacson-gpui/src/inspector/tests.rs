@@ -675,3 +675,87 @@ async fn parsed_hunks_cache_aligned_rows_and_view_paginates_large_diffs() {
         MAX_RENDERED_DIFF_ROWS_STEP
     );
 }
+
+#[test]
+fn deleted_triple_dash_space_line_inside_hunk_remains_removed_row() {
+    let patch = "\
+diff --git a/docs/note.md b/docs/note.md
+index 1111111..2222222 100644
+--- a/docs/note.md
++++ b/docs/note.md
+@@ -1,2 +1,1 @@
+--- note
+ keep
+";
+    let unified = align_hunk_lines(patch, DiffLayoutMode::Unified);
+    assert_eq!(unified.len(), 2);
+    assert_eq!(unified[0].kind, DiffRowKind::Removed);
+    assert_eq!(unified[0].left_text.as_deref(), Some("-- note"));
+    assert_eq!(unified[1].kind, DiffRowKind::Context);
+
+    let side = align_hunk_lines(patch, DiffLayoutMode::SideBySide);
+    assert_eq!(side.len(), 2);
+    assert_eq!(side[0].kind, DiffRowKind::Removed);
+    assert_eq!(side[0].left_text.as_deref(), Some("-- note"));
+}
+
+#[tokio::test]
+async fn apply_expanded_file_patch_preserves_snapshot_byte_len_across_refresh() {
+    let daemon = FakeDiffDaemon::start(|_, _| RpcResponse::DiffSnapshot { files: Vec::new() }).await;
+    let client = LocalDaemonClient::connect(daemon.socket_path.clone())
+        .await
+        .expect("connect fake daemon");
+    let mut ctrl = InspectorController::new(client, local_thread_ref("th-expand-len"));
+    let expanded_patch = "@@ -1,1 +1,2 @@\n fn a() {}\n+fn b() {}\n";
+    let snapshot_byte_len = 312_000u64;
+    assert_ne!(snapshot_byte_len, expanded_patch.len() as u64);
+
+    let capped = capped_entry("src/big.rs", 1, 0, snapshot_byte_len);
+    ctrl.apply_diff_snapshot(vec![capped.clone()]);
+    ctrl.apply_expanded_file_patch("src/big.rs", expanded_patch.to_owned())
+        .expect("expand should succeed");
+    assert_eq!(ctrl.files()[0].entry.byte_len, snapshot_byte_len);
+    assert!(!ctrl.files()[0].entry.capped);
+    assert_eq!(ctrl.files()[0].entry.patch.as_deref(), Some(expanded_patch));
+
+    ctrl.apply_diff_snapshot(vec![capped]);
+    assert!(!ctrl.files()[0].entry.capped);
+    assert_eq!(ctrl.files()[0].entry.byte_len, snapshot_byte_len);
+    assert_eq!(ctrl.files()[0].entry.patch.as_deref(), Some(expanded_patch));
+    assert!(ctrl.files()[0].reused_from_previous);
+}
+
+#[tokio::test]
+async fn stage_hunk_reverts_toggle_and_surfaces_offline_notice_on_failure() {
+    let offline_env = EnvironmentId::from("remote-down");
+    let offline_clone = offline_env.clone();
+    let daemon = FakeDiffDaemon::start(move |cmd, _| match cmd {
+        RpcCommand::StageDiffHunk { .. } => RpcResponse::Error(RpcError::EnvironmentOffline {
+            environment_id: offline_clone.clone(),
+        }),
+        _ => RpcResponse::Error(RpcError::Internal("unexpected".into())),
+    })
+    .await;
+    let client = LocalDaemonClient::connect(daemon.socket_path.clone())
+        .await
+        .expect("connect fake daemon");
+    let thread_ref = GlobalThreadRef::new(offline_env.clone(), ThreadId::from("th-stage"));
+    let mut ctrl = InspectorController::new(client, thread_ref);
+    let patch = "@@ -1,1 +1,2 @@\n a\n+b\n";
+    ctrl.apply_diff_snapshot(vec![sample_entry("src/lib.rs", 1, 0, Some(patch))]);
+
+    let err = ctrl
+        .stage_hunk("src/lib.rs", "@@ -1,1 +1,2 @@", true)
+        .await
+        .expect_err("offline host must reject hunk staging");
+    assert_eq!(
+        err,
+        RpcError::EnvironmentOffline {
+            environment_id: offline_env.clone()
+        }
+    );
+    assert!(!ctrl.is_hunk_staged("src/lib.rs", "@@ -1,1 +1,2 @@"));
+    let notice = ctrl.notice().expect("notice must be recorded");
+    assert_eq!(notice.severity, NoticeSeverity::Error);
+    assert_eq!(notice.offline_environment, Some(offline_env));
+}

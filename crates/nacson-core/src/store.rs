@@ -518,6 +518,17 @@ impl StateStore {
         self.catalog.load().summaries.clone()
     }
 
+    pub fn latest_seq(&self) -> SeqCursor {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .threads
+            .values()
+            .map(|rec| rec.last_seq)
+            .max()
+            .unwrap_or(SeqCursor(0))
+    }
+
     pub fn prompt_mentions(&self, seq: SeqCursor) -> Result<Vec<MentionContext>, CoreError> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         sql::load_prompt_mentions(&inner.conn, seq)

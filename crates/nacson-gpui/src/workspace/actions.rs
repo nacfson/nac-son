@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -6,8 +7,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use nacson_proto::{
-    DiffFileEntry, GlobalThreadRef, RpcCommand, RpcError, RpcResponse, TimelineEventBody,
-    TimelinePage,
+    DiffFileEntry, EnvironmentId, GlobalThreadRef, ProjectId, RpcCommand, RpcError, RpcResponse,
+    ThreadId, ThreadKind, TimelineEventBody, TimelinePage,
 };
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
@@ -15,9 +16,13 @@ use tokio::sync::oneshot;
 use crate::client::LocalDaemonClient;
 use crate::inspector::{InspectorController, InspectorNotice};
 use crate::theme::OpenCodePlexTheme;
-use crate::timeline::{NoticeSeverity, TimelineController, TimelineView, UiNotice, UserThreadAction};
+use crate::timeline::{
+    NoticeSeverity, TimelineController, TimelineDraftState, TimelineView, UiNotice,
+    UserThreadAction,
+};
 
 use super::WORKSPACE_BAR_FONT_PX;
+use super::default_driver;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequestGeneration {
@@ -61,6 +66,7 @@ pub fn delta_affects_catalog_summary(body: &TimelineEventBody) -> bool {
 
 pub(super) struct ActionOutcome {
     pub thread_ref: GlobalThreadRef,
+    pub succeeded: bool,
     pub clear_composer: bool,
     pub clear_commit: bool,
     pub clear_pr_title: bool,
@@ -123,6 +129,7 @@ pub(super) fn dispatch_timeline_action(
         };
         ActionOutcome {
             thread_ref,
+            succeeded: ok,
             clear_composer: ok && is_prompt,
             clear_commit: ok && is_commit,
             clear_pr_title: ok && is_open_pr,
@@ -134,6 +141,72 @@ pub(super) fn dispatch_timeline_action(
 
 pub(super) type DiffPatchOutcome = (GlobalThreadRef, Result<Vec<DiffFileEntry>, InspectorNotice>);
 pub(super) type ExpandPatchOutcome = (GlobalThreadRef, String, Result<String, InspectorNotice>);
+pub(super) type StageHunkOutcome = (
+    GlobalThreadRef,
+    String,
+    String,
+    bool,
+    Result<(), InspectorNotice>,
+);
+
+pub(super) fn dispatch_stage_hunk(
+    rt: &Handle,
+    client: Arc<LocalDaemonClient>,
+    thread_ref: GlobalThreadRef,
+    rel_path: String,
+    hunk_header: String,
+    hunk_patch: String,
+    staged: bool,
+) -> oneshot::Receiver<StageHunkOutcome> {
+    spawn_on_tokio(rt, async move {
+        let env = thread_ref.environment_id.clone();
+        let cmd = RpcCommand::StageDiffHunk {
+            thread_ref: thread_ref.clone(),
+            rel_path: rel_path.clone(),
+            hunk_patch,
+            staged,
+        };
+        let outcome = match client.send_command(&env, cmd).await {
+            Ok(RpcResponse::Ack { .. }) => Ok(()),
+            Ok(other) => Err(InspectorNotice::from_rpc_error(RpcError::Internal(format!(
+                "expected Ack, got {other:?}"
+            )))),
+            Err(err) => Err(InspectorNotice::from_rpc_error(err)),
+        };
+        (thread_ref, rel_path, hunk_header, staged, outcome)
+    })
+}
+
+pub(super) fn dispatch_create_worktree(
+    rt: &Handle,
+    client: Arc<LocalDaemonClient>,
+    thread_id: ThreadId,
+    branch: String,
+    worktree_path: std::path::PathBuf,
+) -> oneshot::Receiver<Result<GlobalThreadRef, UiNotice>> {
+    spawn_on_tokio(rt, async move {
+        let local = EnvironmentId::local();
+        let cmd = RpcCommand::CreateThread {
+            thread_id: thread_id.clone(),
+            title: branch.clone(),
+            kind: ThreadKind::WorktreeAgent {
+                project_id: ProjectId::from("nac-son"),
+                branch,
+                worktree_path,
+                driver: default_driver(),
+            },
+            provenance: None,
+            pinned: false,
+        };
+        match client.send_command(&local, cmd).await {
+            Ok(RpcResponse::Ack { .. }) => Ok(GlobalThreadRef::new(local, thread_id)),
+            Ok(other) => Err(UiNotice::error(format!(
+                "Unexpected CreateThread response: {other:?}"
+            ))),
+            Err(err) => Err(UiNotice::from_rpc_error(err)),
+        }
+    })
+}
 
 pub(super) fn dispatch_refresh_diff(
     rt: &Handle,
@@ -190,13 +263,36 @@ pub(super) fn dispatch_expand_patch(
 
 pub(super) fn apply_action_outcome(
     timeline: &mut TimelineView,
+    drafts: Option<&mut HashMap<GlobalThreadRef, TimelineDraftState>>,
     outcome: ActionOutcome,
 ) -> Option<UiNotice> {
     if timeline.controller().thread_ref() != &outcome.thread_ref {
+        if let Some(url) = outcome.pr_url {
+            timeline.set_thread_pr_url(outcome.thread_ref.clone(), Some(url));
+        }
+        if let Some(drafts) = drafts
+            && let Some(draft) = drafts.get_mut(&outcome.thread_ref)
+        {
+            if outcome.clear_composer {
+                draft.composer_text.clear();
+                draft.attached_mentions.clear();
+                draft.selected_mention_idx = 0;
+                draft.mention_popup_dismissed = false;
+            }
+            if outcome.clear_commit {
+                draft.commit_draft.clear();
+            }
+            if outcome.clear_pr_title {
+                draft.pr_title_draft.clear();
+            }
+            if *draft == TimelineDraftState::default() {
+                drafts.remove(&outcome.thread_ref);
+            }
+        }
         return None;
     }
     if outcome.clear_composer {
-        timeline.set_composer_text(String::new());
+        timeline.clear_composer_submission();
     }
     if outcome.clear_commit {
         timeline.set_commit_draft(String::new());

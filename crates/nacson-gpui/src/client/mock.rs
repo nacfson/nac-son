@@ -466,6 +466,24 @@ fn dispatch_mock_cmd(
             rel_path,
             patch: String::new(),
         },
+        RpcCommand::StageDiffHunk {
+            thread_ref,
+            rel_path,
+            hunk_patch,
+            staged: _,
+        } => {
+            if rel_path.trim().is_empty() || hunk_patch.trim().is_empty() {
+                return RpcResponse::Error(RpcError::InvalidRequest(
+                    "stage hunk path and patch must not be empty".into(),
+                ));
+            }
+            if !guard.threads.contains_key(&thread_ref.thread_id) {
+                return RpcResponse::Error(RpcError::NotFound(thread_ref.thread_id.0));
+            }
+            RpcResponse::Ack {
+                seq: SeqCursor(guard.next_seq),
+            }
+        }
         RpcCommand::StopThreadRun { thread_ref } => match guard.append_event(
             &thread_ref.thread_id,
             TimelineEventBody::ActiveRunChanged { run_id: None },

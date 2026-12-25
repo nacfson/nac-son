@@ -17,9 +17,13 @@ pub const MIN_FONT_PX: f32 = 12.0;
 pub const HAIRLINE_PX: f32 = 1.0;
 pub const ACTIVE_ACCENT_BAR_PX: f32 = 3.0;
 
-// Rounded 8-bit alpha for rgba(15, 0, 0, 0.14) and rgba(253, 252, 252, 0.12).
-const PAPER_HAIRLINE_RGBA: u32 = 0x0f00_0024;
-const DARK_HAIRLINE_RGBA: u32 = 0xfdfc_fc1f;
+const fn rgba_percent_alpha(rgb: u32, alpha_percent: u32) -> u32 {
+    let alpha = (alpha_percent * 255 + 50) / 100;
+    (rgb << 8) | alpha
+}
+
+const PAPER_HAIRLINE_RGBA: u32 = rgba_percent_alpha(0x0f0000, 14);
+const DARK_HAIRLINE_RGBA: u32 = rgba_percent_alpha(0xfdfcfc, 12);
 const DARK_MUTED_INK: u32 = 0xa39e9e;
 
 const ACCENT_INFO: u32 = 0x007aff;

@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render,
-    Styled, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowId,
-    WindowOptions, div, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity, IntoElement,
+    ParentElement, Render, Styled, Subscription, Task, TitlebarOptions, Window, WindowBounds,
+    WindowHandle, WindowId, WindowOptions, div, px, size,
 };
 use nacson_proto::{DriverKind, GlobalThreadRef, ThreadSummary};
 use tokio::runtime::Handle;
@@ -17,19 +17,55 @@ use crate::timeline::{TimelineController, TimelineView, TimelineViewEvent, UiNot
 use super::WORKSPACE_BAR_FONT_PX;
 use super::actions::{
     RequestGeneration, apply_action_outcome, dispatch_expand_patch, dispatch_refresh_diff,
-    dispatch_timeline_action, render_bar_button, render_notice_strip, spawn_on_tokio,
+    dispatch_stage_hunk, dispatch_timeline_action, render_bar_button, render_notice_strip,
+    spawn_on_tokio,
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PopoutWindowId(u64);
 
+enum PopoutEntryKind {
+    HeadlessTest {
+        subscription: WindowSubscription,
+    },
+    LiveWindow {
+        window_id: Option<WindowId>,
+        window_handle: Option<AnyWindowHandle>,
+    },
+}
+
 struct PopoutEntry {
     thread_ref: GlobalThreadRef,
-    // Held only for headless/test pop-outs; live GPUI pop-outs own their single
-    // `WindowSubscription` inside `PopoutThreadView` so closing either drops it once.
-    subscription: Option<WindowSubscription>,
-    window_id: Option<WindowId>,
-    window_handle: Option<AnyWindowHandle>,
+    kind: PopoutEntryKind,
+}
+
+impl PopoutEntry {
+    fn window_id(&self) -> Option<WindowId> {
+        match &self.kind {
+            PopoutEntryKind::LiveWindow { window_id, .. } => *window_id,
+            PopoutEntryKind::HeadlessTest { .. } => None,
+        }
+    }
+
+    fn has_pending_window(&self) -> bool {
+        matches!(
+            self.kind,
+            PopoutEntryKind::LiveWindow {
+                window_id: None,
+                ..
+            }
+        )
+    }
+}
+
+pub struct PopoutLaunchParams {
+    pub client: Arc<LocalDaemonClient>,
+    pub subscription: WindowSubscription,
+    pub thread_ref: GlobalThreadRef,
+    pub theme: OpenCodePlexTheme,
+    pub driver: DriverKind,
+    pub catalog: Vec<ThreadSummary>,
+    pub rt_handle: Option<Handle>,
 }
 
 pub struct PopoutWindowRegistry {
@@ -59,7 +95,7 @@ impl PopoutWindowRegistry {
     }
 
     fn prune_closed_window_ids(&mut self) {
-        if !self.entries.values().any(|entry| entry.window_id.is_none()) {
+        if !self.entries.values().any(PopoutEntry::has_pending_window) {
             self.closed_window_ids.clear();
         }
     }
@@ -70,9 +106,10 @@ impl PopoutWindowRegistry {
             id,
             PopoutEntry {
                 thread_ref,
-                subscription: None,
-                window_id: None,
-                window_handle: None,
+                kind: PopoutEntryKind::LiveWindow {
+                    window_id: None,
+                    window_handle: None,
+                },
             },
         );
         id
@@ -85,9 +122,7 @@ impl PopoutWindowRegistry {
             id,
             PopoutEntry {
                 thread_ref,
-                subscription: Some(subscription),
-                window_id: None,
-                window_handle: None,
+                kind: PopoutEntryKind::HeadlessTest { subscription },
             },
         );
         id
@@ -131,13 +166,15 @@ impl PopoutWindowRegistry {
             let subscription = client.subscribe_window();
             cx.new(|cx| {
                 PopoutThreadView::new(
-                    client,
-                    subscription,
-                    thread_ref,
-                    theme,
-                    driver,
-                    catalog,
-                    rt_handle,
+                    PopoutLaunchParams {
+                        client,
+                        subscription,
+                        thread_ref,
+                        theme,
+                        driver,
+                        catalog,
+                        rt_handle,
+                    },
                     cx,
                 )
             })
@@ -162,7 +199,9 @@ impl PopoutWindowRegistry {
             self.prune_closed_window_ids();
             return false;
         };
-        entry.window_id = Some(window_id);
+        if let PopoutEntryKind::LiveWindow { window_id: slot, .. } = &mut entry.kind {
+            *slot = Some(window_id);
+        }
         self.prune_closed_window_ids();
         true
     }
@@ -176,12 +215,13 @@ impl PopoutWindowRegistry {
         if !self.attach_window_id(win_id, handle.window_id(), window_is_open) {
             return false;
         }
-        if let Some(entry) = self.entries.get_mut(&win_id) {
-            entry.window_handle = Some(handle);
-            true
-        } else {
-            false
+        if let Some(entry) = self.entries.get_mut(&win_id)
+            && let PopoutEntryKind::LiveWindow { window_handle, .. } = &mut entry.kind
+        {
+            *window_handle = Some(handle);
+            return true;
         }
+        false
     }
 
     pub fn close_thread_window(&mut self, win_id: PopoutWindowId, cx: &mut App) -> bool {
@@ -190,7 +230,11 @@ impl PopoutWindowRegistry {
             return false;
         };
         self.prune_closed_window_ids();
-        if let Some(handle) = entry.window_handle {
+        if let PopoutEntryKind::LiveWindow {
+            window_handle: Some(handle),
+            ..
+        } = entry.kind
+        {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         true
@@ -200,14 +244,14 @@ impl PopoutWindowRegistry {
         let matched = self
             .entries
             .iter()
-            .find(|(_, entry)| entry.window_id == Some(window_id))
+            .find(|(_, entry)| entry.window_id() == Some(window_id))
             .map(|(id, _)| *id);
         if let Some(id) = matched {
             self.entries.remove(&id);
             self.prune_closed_window_ids();
             return Some(id);
         }
-        if self.entries.values().any(|entry| entry.window_id.is_none()) {
+        if self.entries.values().any(PopoutEntry::has_pending_window) {
             self.closed_window_ids.insert(window_id);
         }
         None
@@ -228,7 +272,10 @@ impl PopoutWindowRegistry {
     }
 
     pub fn subscription_mut(&mut self, win_id: PopoutWindowId) -> Option<&mut WindowSubscription> {
-        self.entries.get_mut(&win_id)?.subscription.as_mut()
+        match &mut self.entries.get_mut(&win_id)?.kind {
+            PopoutEntryKind::HeadlessTest { subscription } => Some(subscription),
+            PopoutEntryKind::LiveWindow { .. } => None,
+        }
     }
 }
 
@@ -239,6 +286,7 @@ pub struct PopoutThreadView {
     theme: OpenCodePlexTheme,
     timeline: Entity<TimelineView>,
     inspector: Entity<InspectorView>,
+    thread_request_gen: RequestGeneration,
     diff_request_gen: RequestGeneration,
     notice: Option<UiNotice>,
     _subscriptions: Vec<Subscription>,
@@ -246,17 +294,16 @@ pub struct PopoutThreadView {
 }
 
 impl PopoutThreadView {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        client: Arc<LocalDaemonClient>,
-        mut subscription: WindowSubscription,
-        thread_ref: GlobalThreadRef,
-        theme: OpenCodePlexTheme,
-        driver: DriverKind,
-        catalog: Vec<ThreadSummary>,
-        rt_handle: Option<Handle>,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(params: PopoutLaunchParams, cx: &mut Context<Self>) -> Self {
+        let PopoutLaunchParams {
+            client,
+            mut subscription,
+            thread_ref,
+            theme,
+            driver,
+            catalog,
+            rt_handle,
+        } = params;
         let timeline_ctrl = TimelineController::new(Arc::clone(&client), thread_ref.clone(), driver);
         let timeline = cx.new(|cx| {
             TimelineView::new(theme, timeline_ctrl)
@@ -301,6 +348,7 @@ impl PopoutThreadView {
             theme,
             timeline,
             inspector,
+            thread_request_gen: RequestGeneration::new(),
             diff_request_gen: RequestGeneration::new(),
             notice: None,
             _subscriptions: vec![timeline_sub, inspector_sub],
@@ -314,6 +362,7 @@ impl PopoutThreadView {
         let Some(rt) = self.rt_handle.as_ref() else {
             return;
         };
+        let generation = self.thread_request_gen.advance();
         let client = Arc::clone(&self.client);
         let thread_ref = self.thread_ref.clone();
         let rx = spawn_on_tokio(rt, async move {
@@ -325,14 +374,16 @@ impl PopoutThreadView {
                 return;
             };
             let _ = this.update(cx, |view, cx| {
+                if view.thread_ref != thread_ref || !view.thread_request_gen.is_current(generation)
+                {
+                    return;
+                }
                 match result {
                     Ok(page) => {
-                        if view.thread_ref == thread_ref {
-                            view.timeline.update(cx, |tl, cx| {
-                                tl.controller_mut().apply_page(&page);
-                                cx.notify();
-                            });
-                        }
+                        view.timeline.update(cx, |tl, cx| {
+                            tl.controller_mut().apply_page(&page);
+                            cx.notify();
+                        });
                     }
                     Err(err) => {
                         view.notice = Some(UiNotice::error(err.to_string()));
@@ -382,14 +433,22 @@ impl PopoutThreadView {
         event: &TimelineViewEvent,
         cx: &mut Context<Self>,
     ) {
-        let TimelineViewEvent::ActionRequested(action) = event else {
-            if let TimelineViewEvent::JumpToThread(target) = event {
+        let action = match event {
+            TimelineViewEvent::ActionRequested(action) => action,
+            TimelineViewEvent::JumpToThread(target) => {
                 self.notice = Some(UiNotice::info(format!(
                     "Thread jump target {target} is available in the primary window."
                 )));
                 cx.notify();
+                return;
             }
-            return;
+            TimelineViewEvent::CopyReferenceRequested(value) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                self.notice = Some(UiNotice::info(format!("Copied reference: {value}")));
+                cx.notify();
+                return;
+            }
+            TimelineViewEvent::MentionSelected(_) | TimelineViewEvent::NoticeDismissed => return,
         };
         if let UserThreadAction::JumpToThread(target) = action {
             self.notice = Some(UiNotice::info(format!(
@@ -412,7 +471,7 @@ impl PopoutThreadView {
                 let notice = view
                     .timeline
                     .update(cx, |tl, cx| {
-                        let note = apply_action_outcome(tl, outcome);
+                        let note = apply_action_outcome(tl, None, outcome);
                         cx.notify();
                         note
                     });
@@ -468,6 +527,60 @@ impl PopoutThreadView {
                             }
                             Err(notice) => {
                                 view.notice = Some(UiNotice::error(notice.message));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            InspectorEvent::HunkStageToggled {
+                path,
+                hunk_header,
+                staged,
+            } => {
+                let Some(rt) = self.rt_handle.as_ref() else {
+                    return;
+                };
+                let Some(hunk_patch) = self
+                    .inspector
+                    .read_with(cx, |insp, _| insp.controller().hunk_patch(path, hunk_header))
+                else {
+                    return;
+                };
+                let rx = dispatch_stage_hunk(
+                    rt,
+                    Arc::clone(&self.client),
+                    self.thread_ref.clone(),
+                    path.clone(),
+                    hunk_header.clone(),
+                    hunk_patch,
+                    *staged,
+                );
+                cx.spawn(async move |this, cx| {
+                    let Ok((thread_ref, path, hunk_header, staged, outcome)) = rx.await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |view, cx| {
+                        if view.thread_ref != thread_ref {
+                            return;
+                        }
+                        match outcome {
+                            Ok(()) => {
+                                view.inspector.update(cx, |insp, cx| {
+                                    insp.controller_mut().clear_notice();
+                                    cx.notify();
+                                });
+                            }
+                            Err(notice) => {
+                                let ui_msg = notice.message.clone();
+                                view.inspector.update(cx, |insp, cx| {
+                                    insp.controller_mut()
+                                        .set_hunk_staged(&path, &hunk_header, !staged);
+                                    insp.controller_mut().set_notice(Some(notice));
+                                    cx.notify();
+                                });
+                                view.notice = Some(UiNotice::error(ui_msg));
                             }
                         }
                         cx.notify();

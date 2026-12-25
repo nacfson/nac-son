@@ -257,15 +257,17 @@ pub fn resolve_at_query_with_prs(
     ranked.into_iter().map(|(_, _, cand)| cand).collect()
 }
 
-fn active_at_query_start(composer_text: &str) -> Option<usize> {
-    let at_idx = composer_text.rfind('@')?;
-    // Require start-of-input or whitespace before `@` so email addresses stay plain text.
-    if at_idx > 0
-        && !composer_text[..at_idx]
+fn is_at_mention_boundary(text: &str, at_byte_idx: usize) -> bool {
+    at_byte_idx == 0
+        || text[..at_byte_idx]
             .chars()
             .next_back()
             .is_some_and(char::is_whitespace)
-    {
+}
+
+fn active_at_query_start(composer_text: &str) -> Option<usize> {
+    let at_idx = composer_text.rfind('@')?;
+    if !is_at_mention_boundary(composer_text, at_idx) {
         return None;
     }
     let after = &composer_text[at_idx + 1..];

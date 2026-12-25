@@ -220,6 +220,13 @@ impl TimelineView {
         self.selected_mention_idx = 0;
     }
 
+    pub fn clear_composer_submission(&mut self) {
+        self.composer_text.clear();
+        self.attached_mentions.clear();
+        self.selected_mention_idx = 0;
+        self.mention_popup_dismissed = false;
+    }
+
     pub fn composer_text(&self) -> &str {
         &self.composer_text
     }

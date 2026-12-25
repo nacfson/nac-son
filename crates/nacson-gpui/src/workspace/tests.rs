@@ -682,3 +682,102 @@ fn linux_backend_warning_emits_guidance_only_when_both_backends_missing() {
     assert_eq!(linux_backend_warning(true, true, true), None);
     assert_eq!(linux_backend_warning(false, false, false), None);
 }
+
+#[tokio::test]
+async fn apply_action_outcome_clears_mentions_without_clearing_vcs_drafts() {
+    let client = LocalDaemonClient::mock_connected().await;
+    let thread_ref = sample_thread_ref();
+    let ctrl = TimelineController::new(client, thread_ref.clone(), default_driver());
+    let mut tl = TimelineView::new(OpenCodePlexTheme::default(), ctrl);
+    tl.set_composer_text("Check @wt-sample".to_owned());
+    tl.attach_mention(MentionCandidate {
+        handle: "@wt-sample".to_owned(),
+        thread_ref: thread_ref.clone(),
+        title: "sample".to_owned(),
+        kind: ThreadKindTag::WorktreeAgent,
+        project_id: Some(ProjectId::from("nac-son")),
+        diff_stats: None,
+        active_pr_url: None,
+    });
+    tl.set_commit_draft("keep commit".to_owned());
+    tl.set_pr_title_draft("keep pr".to_owned());
+
+    let outcome = super::actions::ActionOutcome {
+        thread_ref,
+        succeeded: true,
+        clear_composer: true,
+        clear_commit: false,
+        clear_pr_title: false,
+        pr_url: None,
+        notice: None,
+    };
+    super::actions::apply_action_outcome(&mut tl, None, outcome);
+    assert!(tl.composer_text().is_empty());
+    assert!(tl.attached_mentions().is_empty());
+    assert_eq!(tl.selected_mention_idx(), 0);
+    assert_eq!(tl.commit_draft(), "keep commit");
+    assert_eq!(tl.pr_title_draft(), "keep pr");
+}
+
+#[tokio::test]
+async fn apply_action_outcome_clears_stashed_draft_after_thread_switch_and_prunes_empty() {
+    let client = LocalDaemonClient::mock_connected().await;
+    let thread_a = GlobalThreadRef::new(EnvironmentId::local(), ThreadId::from("wt-a"));
+    let thread_b = GlobalThreadRef::new(EnvironmentId::local(), ThreadId::from("wt-b"));
+    let ctrl_b = TimelineController::new(client, thread_b, default_driver());
+    let mut tl = TimelineView::new(OpenCodePlexTheme::default(), ctrl_b);
+    tl.set_composer_text("active b draft".to_owned());
+
+    let mut drafts = HashMap::new();
+    drafts.insert(
+        thread_a.clone(),
+        TimelineDraftState {
+            active_input: ActiveInputField::Composer,
+            composer_text: "sent from a".to_owned(),
+            attached_mentions: vec![MentionCandidate {
+                handle: "@wt-a".to_owned(),
+                thread_ref: thread_a.clone(),
+                title: "A".to_owned(),
+                kind: ThreadKindTag::WorktreeAgent,
+                project_id: None,
+                diff_stats: None,
+                active_pr_url: None,
+            }],
+            selected_mention_idx: 2,
+            mention_popup_dismissed: true,
+            commit_draft: "commit a".to_owned(),
+            pr_title_draft: "pr a".to_owned(),
+        },
+    );
+
+    let prompt_outcome = super::actions::ActionOutcome {
+        thread_ref: thread_a.clone(),
+        succeeded: true,
+        clear_composer: true,
+        clear_commit: false,
+        clear_pr_title: false,
+        pr_url: None,
+        notice: None,
+    };
+    assert!(super::actions::apply_action_outcome(&mut tl, Some(&mut drafts), prompt_outcome).is_none());
+    let remaining = drafts.get(&thread_a).expect("vcs drafts still present");
+    assert!(remaining.composer_text.is_empty());
+    assert!(remaining.attached_mentions.is_empty());
+    assert_eq!(remaining.selected_mention_idx, 0);
+    assert!(!remaining.mention_popup_dismissed);
+    assert_eq!(remaining.commit_draft, "commit a");
+    assert_eq!(remaining.pr_title_draft, "pr a");
+    assert_eq!(tl.composer_text(), "active b draft");
+
+    let vcs_outcome = super::actions::ActionOutcome {
+        thread_ref: thread_a.clone(),
+        succeeded: true,
+        clear_composer: false,
+        clear_commit: true,
+        clear_pr_title: true,
+        pr_url: None,
+        notice: None,
+    };
+    super::actions::apply_action_outcome(&mut tl, Some(&mut drafts), vcs_outcome);
+    assert!(!drafts.contains_key(&thread_a));
+}

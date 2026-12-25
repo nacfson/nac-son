@@ -17,6 +17,8 @@ pub enum VcsError {
     InvalidBranch(String),
     #[error("invalid path: {0}")]
     InvalidPath(String),
+    #[error("invalid patch: {0}")]
+    InvalidPatch(String),
     #[error("invalid remote name: {0}")]
     InvalidRemote(String),
     #[error("commit message must not be empty")]
@@ -159,15 +161,84 @@ impl WorktreeManager {
         String::from_utf8(output).map_err(|_| VcsError::BinaryFile(rel_path.to_string()))
     }
 
+    pub fn stage_hunk_patch(
+        worktree_path: &Path,
+        rel_path: &str,
+        hunk_patch: &str,
+        stage: bool,
+    ) -> Result<(), VcsError> {
+        open_repo(worktree_path)?;
+        let canon_wt = std::fs::canonicalize(worktree_path)?;
+        validate_rel_path(&canon_wt, rel_path, LeafSymlinkPolicy::RequireContainedTarget)?;
+        if hunk_patch.trim().is_empty() || hunk_patch.contains('\0') {
+            return Err(VcsError::InvalidPatch(rel_path.to_string()));
+        }
+
+        let mut normalized = if hunk_patch.starts_with("diff --git ")
+            || (hunk_patch.starts_with("--- ") && hunk_patch.contains("\n+++ "))
+        {
+            hunk_patch.to_owned()
+        } else {
+            format!("--- a/{rel_path}\n+++ b/{rel_path}\n{hunk_patch}")
+        };
+        if !normalized.ends_with('\n') {
+            normalized.push('\n');
+        }
+
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(worktree_path)
+            .args(["apply", "--cached", "--unidiff-zero"]);
+        if !stage {
+            cmd.arg("-R");
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(normalized.as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            return Err(VcsError::CommandFailed {
+                program: "git".into(),
+                status: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn commit_all(worktree_path: &Path, message: &str) -> Result<String, VcsError> {
         if message.trim().is_empty() {
             return Err(VcsError::EmptyCommitMessage);
         }
         open_repo(worktree_path)?;
 
-        let mut add = Command::new("git");
-        add.arg("-C").arg(worktree_path).args(["add", "-A"]);
-        run_checked_command(add, "git", &[0])?;
+        let staged_status = Command::new("git")
+            .arg("-C")
+            .arg(worktree_path)
+            .args(["diff", "--cached", "--quiet"])
+            .output()?;
+        match staged_status.status.code() {
+            Some(0) => {
+                let mut add = Command::new("git");
+                add.arg("-C").arg(worktree_path).args(["add", "-A"]);
+                run_checked_command(add, "git", &[0])?;
+            }
+            Some(1) => {}
+            other => {
+                return Err(VcsError::CommandFailed {
+                    program: "git".into(),
+                    status: other,
+                    stderr: String::from_utf8_lossy(&staged_status.stderr)
+                        .trim()
+                        .to_string(),
+                });
+            }
+        }
 
         let mut child = Command::new("git")
             .arg("-C")
@@ -1197,5 +1268,88 @@ mod tests {
         let del = diffs.iter().find(|d| d.path == "deleted.bin").unwrap();
         assert!(del.binary && del.capped && del.patch.is_none());
         assert_eq!(del.byte_len, 11);
+    }
+
+    #[test]
+    fn stage_hunk_patch_commits_only_staged_hunk_and_supports_unstage() {
+        let dir = tempdir().unwrap();
+        init_seed_repo(dir.path());
+        let mut initial = String::new();
+        for i in 1..=25 {
+            initial.push_str(&format!("line {i}\n"));
+        }
+        std::fs::write(dir.path().join("multi.txt"), &initial).unwrap();
+        run_git(dir.path(), &["add", "multi.txt"]);
+        run_git(dir.path(), &["commit", "-m", "add multi.txt"]);
+
+        let wt =
+            WorktreeManager::create_worktree(dir.path(), &dir.path().join(".wt"), "feat/hunks")
+                .unwrap();
+        let updated = initial
+            .replace("line 2\n", "line 2 staged\n")
+            .replace("line 22\n", "line 22 unstaged\n");
+        std::fs::write(wt.join("multi.txt"), &updated).unwrap();
+
+        let patch = WorktreeManager::expand_file_patch(&wt, "multi.txt").unwrap();
+        let mut hunks = Vec::new();
+        let mut current = String::new();
+        for line in patch.lines() {
+            if line.starts_with("@@ ") {
+                if !current.is_empty() {
+                    hunks.push(std::mem::take(&mut current));
+                }
+                current.push_str(line);
+                current.push('\n');
+            } else if !current.is_empty() {
+                current.push_str(line);
+                current.push('\n');
+            }
+        }
+        if !current.is_empty() {
+            hunks.push(current);
+        }
+        assert_eq!(hunks.len(), 2, "expected two separated hunks:\n{patch}");
+
+        WorktreeManager::stage_hunk_patch(&wt, "multi.txt", &hunks[0], true).unwrap();
+        WorktreeManager::stage_hunk_patch(&wt, "multi.txt", &hunks[0], false).unwrap();
+        let clean_cached = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["diff", "--cached", "--quiet"])
+            .status()
+            .unwrap();
+        assert_eq!(clean_cached.code(), Some(0), "unstaging hunk must clear index");
+
+        WorktreeManager::stage_hunk_patch(&wt, "multi.txt", &hunks[0], true).unwrap();
+        let sha = WorktreeManager::commit_all(&wt, "commit only first hunk").unwrap();
+        assert!(!sha.is_empty());
+
+        let committed = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["show", "HEAD:multi.txt"])
+            .output()
+            .unwrap();
+        let committed_text = String::from_utf8(committed.stdout).unwrap();
+        assert!(committed_text.contains("line 2 staged\n"));
+        assert!(
+            !committed_text.contains("line 22 unstaged\n"),
+            "unstaged hunk must not be included in commit:\n{committed_text}"
+        );
+
+        let remaining_diff = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["diff", "--", "multi.txt"])
+            .output()
+            .unwrap();
+        let remaining_text = String::from_utf8(remaining_diff.stdout).unwrap();
+        assert!(remaining_text.contains("+line 22 unstaged"));
+        assert!(!remaining_text.contains("+line 2 staged"));
+
+        assert!(matches!(
+            WorktreeManager::stage_hunk_patch(&wt, "../escape.txt", &hunks[1], true),
+            Err(VcsError::InvalidPath(_))
+        ));
     }
 }

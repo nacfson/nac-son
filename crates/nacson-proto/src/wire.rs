@@ -166,6 +166,12 @@ pub enum RpcCommand {
         thread_ref: GlobalThreadRef,
         rel_path: String,
     },
+    StageDiffHunk {
+        thread_ref: GlobalThreadRef,
+        rel_path: String,
+        hunk_patch: String,
+        staged: bool,
+    },
     GetCatalogConditional {
         if_none_match: Option<Etag>,
     },

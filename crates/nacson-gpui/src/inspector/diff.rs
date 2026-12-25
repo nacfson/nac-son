@@ -284,8 +284,6 @@ pub fn align_hunk_lines(patch: &str, mode: DiffLayoutMode) -> Vec<AlignedDiffRow
         if line == "\\ No newline at end of file" {
             continue;
         }
-        // Only recognize file headers outside remaining hunk counts so lines such as
-        // a deleted Markdown horizontal rule (`----`) remain diff content.
         if (!in_hunk || (old_rem == 0 && new_rem == 0)) && is_file_metadata_line(line) {
             flush_pending(&mut rows, &mut pending_removed, &mut pending_added);
             in_hunk = false;
@@ -483,9 +481,34 @@ impl InspectorController {
         self.notice = None;
     }
 
+    pub fn set_notice(&mut self, notice: Option<InspectorNotice>) {
+        self.notice = notice;
+    }
+
     pub fn is_hunk_staged(&self, path: &str, hunk_header: &str) -> bool {
         self.staged_hunks
             .contains(&(normalize_diff_path(path), hunk_header.to_owned()))
+    }
+
+    pub fn set_hunk_staged(&mut self, path: &str, hunk_header: &str, staged: bool) {
+        let key = (normalize_diff_path(path), hunk_header.to_owned());
+        if staged {
+            self.staged_hunks.insert(key);
+        } else {
+            self.staged_hunks.remove(&key);
+        }
+    }
+
+    pub fn hunk_patch(&self, path: &str, hunk_header: &str) -> Option<String> {
+        let norm_path = normalize_diff_path(path);
+        let file = self
+            .files
+            .iter()
+            .find(|f| normalize_diff_path(&f.entry.path) == norm_path)?;
+        file.hunks
+            .iter()
+            .find(|h| h.header == hunk_header)
+            .map(|h| h.raw_patch.clone())
     }
 
     pub fn toggle_hunk_staged(&mut self, path: &str, hunk_header: &str) -> bool {
@@ -496,6 +519,45 @@ impl InspectorController {
         } else {
             self.staged_hunks.insert(key);
             true
+        }
+    }
+
+    pub async fn stage_hunk(
+        &mut self,
+        rel_path: &str,
+        hunk_header: &str,
+        staged: bool,
+    ) -> Result<(), RpcError> {
+        let Some(hunk_patch) = self.hunk_patch(rel_path, hunk_header) else {
+            let err = RpcError::NotFound(format!("hunk not loaded: {rel_path} ({hunk_header})"));
+            self.notice = Some(InspectorNotice::from_rpc_error(err.clone()));
+            return Err(err);
+        };
+        let prev_staged = self.is_hunk_staged(rel_path, hunk_header);
+        self.set_hunk_staged(rel_path, hunk_header, staged);
+        let env = self.thread_ref.environment_id.clone();
+        let cmd = RpcCommand::StageDiffHunk {
+            thread_ref: self.thread_ref.clone(),
+            rel_path: rel_path.to_owned(),
+            hunk_patch,
+            staged,
+        };
+        match self.client.send_command(&env, cmd).await {
+            Ok(RpcResponse::Ack { .. }) => {
+                self.notice = None;
+                Ok(())
+            }
+            Ok(other) => {
+                self.set_hunk_staged(rel_path, hunk_header, prev_staged);
+                let err = RpcError::Internal(format!("expected Ack, got {other:?}"));
+                self.notice = Some(InspectorNotice::from_rpc_error(err.clone()));
+                Err(err)
+            }
+            Err(err) => {
+                self.set_hunk_staged(rel_path, hunk_header, prev_staged);
+                self.notice = Some(InspectorNotice::from_rpc_error(err.clone()));
+                Err(err)
+            }
         }
     }
 
@@ -604,7 +666,6 @@ impl InspectorController {
             return Err(err);
         };
         file.entry.capped = false;
-        file.entry.byte_len = patch.len() as u64;
         file.entry.patch = Some(patch.clone());
         file.hunks = Arc::new(parse_diff_hunks(&patch));
         file.reused_from_previous = false;

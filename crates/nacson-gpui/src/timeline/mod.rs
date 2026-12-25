@@ -5,6 +5,8 @@ mod view;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_regression;
 
 pub use controller::{
     DriverFamily, GateResolution, NoticeSeverity, TimelineController, UiNotice, UserThreadAction,

@@ -1,15 +1,17 @@
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription, Task, Window, WindowId,
-    div, px,
+    AnyWindowHandle, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription,
+    Task, Window, WindowId, div, px,
 };
 use nacson_proto::{EnvironmentId, GlobalThreadRef, RpcError, ThreadId, ThreadSummary};
 use tokio::runtime::Handle;
 
-use crate::client::{ClientStreamEvent, LocalDaemonClient, WindowSubscription};
+use crate::client::{ClientError, ClientStreamEvent, LocalDaemonClient, WindowSubscription};
 use crate::inspector::{
     HermesStatus, InspectorController, InspectorEvent, InspectorView, TerminalGridAdapter,
 };
@@ -20,8 +22,9 @@ use crate::timeline::{
 };
 
 use super::actions::{
-    RequestGeneration, apply_action_outcome, delta_affects_catalog_summary, dispatch_expand_patch,
-    dispatch_refresh_diff, dispatch_timeline_action, render_notice_strip, spawn_on_tokio,
+    RequestGeneration, apply_action_outcome, delta_affects_catalog_summary,
+    dispatch_create_worktree, dispatch_expand_patch, dispatch_refresh_diff, dispatch_stage_hunk,
+    dispatch_timeline_action, render_notice_strip, spawn_on_tokio,
 };
 use super::chrome::{render_palette_overlay, render_top_bar};
 use super::palette::{CommandPaletteItem, PaletteAction, default_palette_items, filter_palette};
@@ -42,10 +45,13 @@ pub struct WorkspaceView {
     inspector: Entity<InspectorView>,
     catalog: Vec<ThreadSummary>,
     drafts: HashMap<GlobalThreadRef, TimelineDraftState>,
+    offline_environments: BTreeSet<EnvironmentId>,
     catalog_refresh_in_flight: bool,
     catalog_refresh_pending: bool,
     catalog_request_gen: RequestGeneration,
+    thread_request_gen: RequestGeneration,
     diff_request_gen: RequestGeneration,
+    next_worktree_seq: u64,
     focus_handle: FocusHandle,
     notice: Option<UiNotice>,
     _subscriptions: Vec<Subscription>,
@@ -85,12 +91,14 @@ impl WorkspaceView {
             .unwrap_or_else(|| GlobalThreadRef::new(EnvironmentId::local(), ThreadId::from("inbox")));
         let connected = subscription.is_connected();
 
+        let mut initial_offline = BTreeSet::new();
+        if !connected {
+            initial_offline.insert(EnvironmentId::local());
+        }
         let sidebar = cx.new(|_| {
             let mut view = SidebarView::new(theme);
-            if !connected {
-                let mut offline = BTreeSet::new();
-                offline.insert(EnvironmentId::local());
-                view.set_offline_environments(offline);
+            if !initial_offline.is_empty() {
+                view.set_offline_environments(initial_offline.clone());
             }
             view
         });
@@ -147,10 +155,13 @@ impl WorkspaceView {
             inspector,
             catalog: Vec::new(),
             drafts: HashMap::new(),
+            offline_environments: initial_offline,
             catalog_refresh_in_flight: false,
             catalog_refresh_pending: false,
             catalog_request_gen: RequestGeneration::new(),
+            thread_request_gen: RequestGeneration::new(),
             diff_request_gen: RequestGeneration::new(),
+            next_worktree_seq: 0,
             focus_handle,
             notice: initial_notice,
             _subscriptions: vec![sidebar_sub, timeline_sub, inspector_sub],
@@ -174,8 +185,64 @@ impl WorkspaceView {
         &mut self.registry
     }
 
-    pub(super) fn timeline(&self) -> &Entity<TimelineView> {
+    pub fn timeline(&self) -> &Entity<TimelineView> {
         &self.timeline
+    }
+
+    pub fn sidebar(&self) -> &Entity<SidebarView> {
+        &self.sidebar
+    }
+
+    pub fn inspector(&self) -> &Entity<InspectorView> {
+        &self.inspector
+    }
+
+    pub fn offline_environments(&self) -> &BTreeSet<EnvironmentId> {
+        &self.offline_environments
+    }
+
+    pub fn set_env_offline(
+        &mut self,
+        env_id: EnvironmentId,
+        offline: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if offline {
+            self.offline_environments.insert(env_id)
+        } else {
+            self.offline_environments.remove(&env_id)
+        };
+        if changed {
+            let snapshot = self.offline_environments.clone();
+            self.sidebar.update(cx, |sb, cx| {
+                sb.set_offline_environments(snapshot);
+                cx.notify();
+            });
+        }
+    }
+
+    pub fn apply_catalog_summaries(
+        &mut self,
+        list: Vec<ThreadSummary>,
+        cx: &mut Context<Self>,
+    ) {
+        self.catalog = list.clone();
+        self.offline_environments.remove(&EnvironmentId::local());
+        let offline = self.offline_environments.clone();
+        self.sidebar.update(cx, |sb, cx| {
+            sb.set_summaries(list.clone());
+            sb.set_offline_environments(offline);
+            cx.notify();
+        });
+        self.timeline.update(cx, |tl, cx| {
+            tl.set_catalog(list.clone());
+            cx.notify();
+        });
+        if self.state.selected_thread.is_none()
+            && let Some(first) = list.first()
+        {
+            self.select_thread(first.thread_ref.clone(), cx);
+        }
     }
 
     pub fn on_window_closed(&mut self, window_id: WindowId, cx: &mut Context<Self>) {
@@ -270,23 +337,15 @@ impl WorkspaceView {
                     match outcome {
                         Ok(summaries) => {
                             let list = summaries.as_ref().clone();
-                            view.catalog = list.clone();
-                            view.sidebar.update(cx, |sb, cx| {
-                                sb.set_summaries(list.clone());
-                                sb.set_offline_environments(BTreeSet::new());
-                                cx.notify();
-                            });
-                            view.timeline.update(cx, |tl, cx| {
-                                tl.set_catalog(list.clone());
-                                cx.notify();
-                            });
-                            if view.state.selected_thread.is_none()
-                                && let Some(first) = list.first()
-                            {
-                                view.select_thread(first.thread_ref.clone(), cx);
-                            }
+                            view.apply_catalog_summaries(list, cx);
                         }
                         Err(err) => {
+                            if let ClientError::Rpc(RpcError::EnvironmentOffline {
+                                ref environment_id,
+                            }) = err
+                            {
+                                view.set_env_offline(environment_id.clone(), true, cx);
+                            }
                             view.notice = Some(UiNotice::error(err.to_string()));
                         }
                     }
@@ -306,6 +365,7 @@ impl WorkspaceView {
         if outgoing.as_ref() == Some(&thread_ref) {
             return;
         }
+        let _ = self.thread_request_gen.advance();
         let _ = self.diff_request_gen.advance();
         self.state.select_thread(Some(thread_ref.clone()));
         let client = Arc::clone(self.registry.client());
@@ -335,6 +395,7 @@ impl WorkspaceView {
         let Some(rt) = self.rt_handle.as_ref() else {
             return;
         };
+        let generation = self.thread_request_gen.advance();
         let client = Arc::clone(self.registry.client());
         let page_thread = thread_ref.clone();
         let rx = spawn_on_tokio(rt, async move {
@@ -346,17 +407,26 @@ impl WorkspaceView {
                 return;
             };
             let _ = this.update(cx, |view, cx| {
-                if view.state.selected_thread.as_ref() != Some(&loaded_ref) {
+                if view.state.selected_thread.as_ref() != Some(&loaded_ref)
+                    || !view.thread_request_gen.is_current(generation)
+                {
                     return;
                 }
                 match result {
                     Ok(page) => {
+                        view.set_env_offline(loaded_ref.environment_id.clone(), false, cx);
                         view.timeline.update(cx, |tl, cx| {
                             tl.controller_mut().apply_page(&page);
                             cx.notify();
                         });
                     }
                     Err(err) => {
+                        if let ClientError::Rpc(RpcError::EnvironmentOffline {
+                            ref environment_id,
+                        }) = err
+                        {
+                            view.set_env_offline(environment_id.clone(), true, cx);
+                        }
                         view.notice = Some(UiNotice::error(err.to_string()));
                     }
                 }
@@ -385,12 +455,16 @@ impl WorkspaceView {
                 }
                 match outcome {
                     Ok(files) => {
+                        view.set_env_offline(loaded_ref.environment_id.clone(), false, cx);
                         view.inspector.update(cx, |insp, cx| {
                             insp.controller_mut().apply_diff_snapshot(files);
                             cx.notify();
                         });
                     }
                     Err(notice) => {
+                        if let Some(env_id) = notice.offline_environment.clone() {
+                            view.set_env_offline(env_id, true, cx);
+                        }
                         view.notice = Some(UiNotice::error(notice.message));
                     }
                 }
@@ -484,10 +558,61 @@ impl WorkspaceView {
                 self.select_thread(thread_ref.clone(), cx);
             }
             SidebarEvent::NewWorktreeRequested => {
-                self.notice = Some(UiNotice::info(
-                    "Use Ctrl+K to switch threads or start worktrees via nacsond.",
-                ));
-                cx.notify();
+                let Some(rt) = self.rt_handle.as_ref() else {
+                    self.notice = Some(UiNotice::warning(
+                        "Cannot create worktree thread without an active daemon runtime.",
+                    ));
+                    cx.notify();
+                    return;
+                };
+                let millis = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis());
+                let (thread_id, branch, worktree_path) = loop {
+                    self.next_worktree_seq = self.next_worktree_seq.wrapping_add(1);
+                    let slug = format!("wt-{millis}-{}", self.next_worktree_seq);
+                    let candidate = ThreadId::from(slug.as_str());
+                    if !self
+                        .catalog
+                        .iter()
+                        .any(|s| s.thread_ref.environment_id == EnvironmentId::local() && s.thread_ref.thread_id == candidate)
+                    {
+                        break (
+                            candidate,
+                            format!("feat/{slug}"),
+                            PathBuf::from(format!("/tmp/nacson-{slug}")),
+                        );
+                    }
+                };
+                let rx = dispatch_create_worktree(
+                    rt,
+                    Arc::clone(self.registry.client()),
+                    thread_id,
+                    branch,
+                    worktree_path,
+                );
+                cx.spawn(async move |this, cx| {
+                    let Ok(result) = rx.await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |view, cx| {
+                        match result {
+                            Ok(thread_ref) => {
+                                view.set_env_offline(EnvironmentId::local(), false, cx);
+                                view.refresh_catalog(cx);
+                                view.select_thread(thread_ref, cx);
+                            }
+                            Err(notice) => {
+                                if let Some(env_id) = notice.offline_environment.clone() {
+                                    view.set_env_offline(env_id, true, cx);
+                                }
+                                view.notice = Some(notice);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             SidebarEvent::HostFilterChanged(_) | SidebarEvent::WorkingShelfToggled(_) => {}
         }
@@ -519,8 +644,18 @@ impl WorkspaceView {
                         return;
                     };
                     let _ = this.update(cx, |view, cx| {
+                        if let Some(env_id) = outcome
+                            .notice
+                            .as_ref()
+                            .and_then(|note| note.offline_environment.clone())
+                        {
+                            view.set_env_offline(env_id, true, cx);
+                        } else if outcome.succeeded {
+                            view.set_env_offline(outcome.thread_ref.environment_id.clone(), false, cx);
+                        }
+                        let drafts = &mut view.drafts;
                         let notice = view.timeline.update(cx, |tl, cx| {
-                            let note = apply_action_outcome(tl, outcome);
+                            let note = apply_action_outcome(tl, Some(drafts), outcome);
                             cx.notify();
                             note
                         });
@@ -533,7 +668,8 @@ impl WorkspaceView {
                 .detach();
             }
             TimelineViewEvent::CopyReferenceRequested(value) => {
-                self.notice = Some(UiNotice::info(format!("Reference ready: {value}")));
+                cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                self.notice = Some(UiNotice::info(format!("Copied reference: {value}")));
                 cx.notify();
             }
             TimelineViewEvent::MentionSelected(_) | TimelineViewEvent::NoticeDismissed => {}
@@ -575,6 +711,7 @@ impl WorkspaceView {
                         }
                         match outcome {
                             Ok(patch) => {
+                                view.set_env_offline(loaded_ref.environment_id.clone(), false, cx);
                                 let apply_err = view.inspector.update(cx, |insp, cx| {
                                     let res = insp
                                         .controller_mut()
@@ -589,7 +726,71 @@ impl WorkspaceView {
                                 }
                             }
                             Err(notice) => {
+                                if let Some(env_id) = notice.offline_environment.clone() {
+                                    view.set_env_offline(env_id, true, cx);
+                                }
                                 view.notice = Some(UiNotice::error(notice.message));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            InspectorEvent::HunkStageToggled {
+                path,
+                hunk_header,
+                staged,
+            } => {
+                let (Some(rt), Some(active)) = (
+                    self.rt_handle.as_ref(),
+                    self.state.selected_thread.clone(),
+                ) else {
+                    return;
+                };
+                let Some(hunk_patch) = self
+                    .inspector
+                    .read_with(cx, |insp, _| insp.controller().hunk_patch(path, hunk_header))
+                else {
+                    return;
+                };
+                let rx = dispatch_stage_hunk(
+                    rt,
+                    Arc::clone(self.registry.client()),
+                    active,
+                    path.clone(),
+                    hunk_header.clone(),
+                    hunk_patch,
+                    *staged,
+                );
+                cx.spawn(async move |this, cx| {
+                    let Ok((loaded_ref, path, hunk_header, staged, outcome)) = rx.await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |view, cx| {
+                        if view.state.selected_thread.as_ref() != Some(&loaded_ref) {
+                            return;
+                        }
+                        match outcome {
+                            Ok(()) => {
+                                view.set_env_offline(loaded_ref.environment_id.clone(), false, cx);
+                                view.inspector.update(cx, |insp, cx| {
+                                    insp.controller_mut().clear_notice();
+                                    cx.notify();
+                                });
+                            }
+                            Err(notice) => {
+                                if let Some(env_id) = notice.offline_environment.clone() {
+                                    view.set_env_offline(env_id, true, cx);
+                                }
+                                let ui_msg = notice.message.clone();
+                                view.inspector.update(cx, |insp, cx| {
+                                    insp.controller_mut()
+                                        .set_hunk_staged(&path, &hunk_header, !staged);
+                                    insp.controller_mut().set_notice(Some(notice));
+                                    cx.notify();
+                                });
+                                view.notice = Some(UiNotice::error(ui_msg));
                             }
                         }
                         cx.notify();
@@ -601,7 +802,7 @@ impl WorkspaceView {
         }
     }
 
-    fn handle_key_down(
+    fn capture_palette_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -683,12 +884,11 @@ impl Render for WorkspaceView {
             );
         }
 
-        // Capture phase lets Ctrl+K and palette navigation preempt focused child inputs.
         let mut root = div()
             .id("workspace-root")
             .relative()
             .track_focus(&self.focus_handle)
-            .capture_key_down(cx.listener(Self::handle_key_down))
+            .capture_key_down(cx.listener(Self::capture_palette_key_down))
             .flex()
             .flex_col()
             .size_full()

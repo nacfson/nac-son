@@ -25,6 +25,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
 nacson-daemon = { path = "../nacson-daemon" }
 nacson-oracle = { path = "../nacson-oracle" }
 proptest.workspace = true

@@ -21,84 +21,120 @@ use crate::theme::{
 
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
-fn make_summary(
-    env: &str,
-    id: &str,
-    title: &str,
+struct SummaryFixture<'a> {
+    env: &'a str,
+    id: &'a str,
+    title: &'a str,
     kind: ThreadKindTag,
-    project: Option<&str>,
+    project: Option<&'a str>,
     bucket: ShelfBucket,
     diff_stats: Option<(u32, u32)>,
     last_seq: u64,
-) -> ThreadSummary {
-    ThreadSummary::new_bounded(
-        GlobalThreadRef::new(EnvironmentId::from(env), ThreadId::from(id)),
-        title.to_owned(),
-        kind,
-        project.map(ProjectId::from),
-        bucket,
-        false,
-        false,
-        None,
-        diff_stats,
-        Etag::from_hash_hex(&format!("etag-{last_seq}")),
-        SeqCursor(last_seq),
-    )
+}
+
+impl<'a> SummaryFixture<'a> {
+    fn new(
+        env: &'a str,
+        id: &'a str,
+        title: &'a str,
+        kind: ThreadKindTag,
+        bucket: ShelfBucket,
+        last_seq: u64,
+    ) -> Self {
+        Self {
+            env,
+            id,
+            title,
+            kind,
+            project: None,
+            bucket,
+            diff_stats: None,
+            last_seq,
+        }
+    }
+
+    fn project(mut self, project: &'a str) -> Self {
+        self.project = Some(project);
+        self
+    }
+
+    fn diff_stats(mut self, added: u32, removed: u32) -> Self {
+        self.diff_stats = Some((added, removed));
+        self
+    }
+
+    fn build(self) -> ThreadSummary {
+        ThreadSummary::new_bounded(
+            GlobalThreadRef::new(EnvironmentId::from(self.env), ThreadId::from(self.id)),
+            self.title.to_owned(),
+            self.kind,
+            self.project.map(ProjectId::from),
+            self.bucket,
+            false,
+            false,
+            None,
+            self.diff_stats,
+            Etag::from_hash_hex(&format!("etag-{}", self.last_seq)),
+            SeqCursor(self.last_seq),
+        )
+    }
 }
 
 fn sample_multi_host_summaries() -> Vec<ThreadSummary> {
     vec![
-        make_summary(
+        SummaryFixture::new(
             "local",
             "bot-poteto",
             "poteto",
             ThreadKindTag::BotSession,
-            Some("nac-son"),
             ShelfBucket::Pinned,
-            None,
             50,
-        ),
-        make_summary(
+        )
+        .project("nac-son")
+        .build(),
+        SummaryFixture::new(
             "zotDebian",
             "th-ssh-lock",
             "feat/ssh-launch-lock",
             ThreadKindTag::WorktreeAgent,
-            Some("infra"),
             ShelfBucket::ActiveNeedsAttention,
-            Some((42, 7)),
             40,
-        ),
-        make_summary(
+        )
+        .project("infra")
+        .diff_stats(42, 7)
+        .build(),
+        SummaryFixture::new(
             "alpha-box",
             "room-ops",
             "Ops SSH Room",
             ThreadKindTag::BotGroupRoom,
-            Some("infra"),
             ShelfBucket::Working,
-            None,
             30,
-        ),
-        make_summary(
+        )
+        .project("infra")
+        .build(),
+        SummaryFixture::new(
             "zotDebian",
             "th-docs",
             "SSH notes cleanup",
             ThreadKindTag::WorktreeAgent,
-            Some("docs"),
             ShelfBucket::Settled,
-            Some((10, 2)),
             20,
-        ),
-        make_summary(
+        )
+        .project("docs")
+        .diff_stats(10, 2)
+        .build(),
+        SummaryFixture::new(
             "local",
             "th-theme",
             "feat/plex-tokens",
             ThreadKindTag::WorktreeAgent,
-            Some("nac-son"),
             ShelfBucket::Settled,
-            Some((88, 3)),
             10,
-        ),
+        )
+        .project("nac-son")
+        .diff_stats(88, 3)
+        .build(),
     ]
 }
 

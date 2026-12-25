@@ -127,7 +127,7 @@ impl TimelineView {
                 card.into_any_element()
             }
             TimelineEventBody::GateRequested { gate_id, question } => {
-                self.render_gate_card(seq_label, gate_id, question, tokens, cx)
+                self.render_gate_card(event.seq, gate_id, question, tokens, cx)
                     .into_any_element()
             }
             TimelineEventBody::GateResolved {
@@ -228,12 +228,13 @@ impl TimelineView {
 
     fn render_gate_card(
         &self,
-        seq_label: String,
+        seq: SeqCursor,
         gate_id: &str,
         question: &str,
         tokens: &TimelineChromeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let seq_label = format!("#{seq}");
         let resolution = self.controller().gate_resolution(gate_id);
         let mut card = div()
             .flex()
@@ -297,7 +298,7 @@ impl TimelineView {
                     .items_center()
                     .gap(px(6.0))
                     .child(render_action_button(
-                        SharedString::from(format!("timeline-gate-approve-{gate_id}")),
+                        SharedString::from(format!("timeline-gate-approve-{}-{gate_id}", seq.0)),
                         SharedString::from("Approve"),
                         true,
                         tokens,
@@ -311,7 +312,7 @@ impl TimelineView {
                         }),
                     ))
                     .child(render_action_button(
-                        SharedString::from(format!("timeline-gate-deny-{gate_id}")),
+                        SharedString::from(format!("timeline-gate-deny-{}-{gate_id}", seq.0)),
                         SharedString::from("Deny"),
                         false,
                         tokens,

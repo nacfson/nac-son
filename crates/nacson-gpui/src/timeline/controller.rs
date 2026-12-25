@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use nacson_proto::{
     DriverKind, EnvironmentId, GlobalThreadRef, Provenance, RpcCommand, RpcError, RpcResponse,
-    RunId, ThreadId, ThreadKind, ThreadKindTag, TimelineEvent, TimelineEventBody, TimelinePage,
-    TriggerSource,
+    RunId, ShelfBucket, ThreadId, ThreadKind, ThreadKindTag, TimelineEvent, TimelineEventBody,
+    TimelinePage, TriggerSource,
 };
 
 use crate::client::LocalDaemonClient;
@@ -191,6 +191,33 @@ struct TimelineBaseState {
     active_pr_url: Option<String>,
 }
 
+struct SeqOrderedEvents(Vec<TimelineEvent>);
+
+impl SeqOrderedEvents {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn insert_dedup(&mut self, event: TimelineEvent) -> bool {
+        let Err(insert_idx) = self
+            .0
+            .binary_search_by_key(&event.seq, |existing| existing.seq)
+        else {
+            return false;
+        };
+        self.0.insert(insert_idx, event);
+        true
+    }
+
+    fn as_slice(&self) -> &[TimelineEvent] {
+        &self.0
+    }
+
+    fn iter_ascending(&self) -> std::slice::Iter<'_, TimelineEvent> {
+        self.0.iter()
+    }
+}
+
 pub struct TimelineController {
     transport: TimelineTransport,
     thread_ref: GlobalThreadRef,
@@ -201,7 +228,7 @@ pub struct TimelineController {
     current_driver: DriverKind,
     driver_profiles: BTreeMap<DriverFamily, DriverKind>,
     active_run: Option<RunId>,
-    events: Vec<TimelineEvent>,
+    events: SeqOrderedEvents,
     resolved_gates: BTreeMap<String, GateResolution>,
     tokens_used_override: Option<u64>,
     pinned: bool,
@@ -256,7 +283,7 @@ impl TimelineController {
             current_driver: driver,
             driver_profiles,
             active_run: None,
-            events: Vec::new(),
+            events: SeqOrderedEvents::new(),
             resolved_gates: BTreeMap::new(),
             tokens_used_override: None,
             pinned: false,
@@ -317,7 +344,7 @@ impl TimelineController {
     }
 
     pub fn events(&self) -> &[TimelineEvent] {
-        &self.events
+        self.events.as_slice()
     }
 
     pub fn is_pinned(&self) -> bool {
@@ -360,7 +387,7 @@ impl TimelineController {
     pub fn pending_gate_ids(&self) -> Vec<&str> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
-        for event in &self.events {
+        for event in self.events.iter_ascending() {
             if let TimelineEventBody::GateRequested { gate_id, .. } = &event.body
                 && !self.resolved_gates.contains_key(gate_id)
                 && seen.insert(gate_id.as_str())
@@ -418,11 +445,7 @@ impl TimelineController {
             if event.thread_ref != self.thread_ref {
                 continue;
             }
-            if let Err(insert_idx) = self
-                .events
-                .binary_search_by_key(&event.seq, |existing| existing.seq)
-            {
-                self.events.insert(insert_idx, event.clone());
+            if self.events.insert_dedup(event.clone()) {
                 changed = true;
             }
         }
@@ -435,14 +458,9 @@ impl TimelineController {
         if event.thread_ref != self.thread_ref {
             return;
         }
-        let Err(insert_idx) = self
-            .events
-            .binary_search_by_key(&event.seq, |existing| existing.seq)
-        else {
-            return;
-        };
-        self.events.insert(insert_idx, event);
-        self.recompute_derived_state();
+        if self.events.insert_dedup(event) {
+            self.recompute_derived_state();
+        }
     }
 
     fn remember_driver_profile(&mut self, driver: &DriverKind) {
@@ -466,8 +484,7 @@ impl TimelineController {
         self.driver_profiles
             .insert(DriverFamily::of(&current_driver), current_driver.clone());
 
-        // Fold strictly in ascending `seq` order so backward pagination and late arrivals never clobber newer state.
-        for event in &self.events {
+        for event in self.events.iter_ascending() {
             match &event.body {
                 TimelineEventBody::ThreadCreated {
                     title: created_title,
@@ -518,6 +535,9 @@ impl TimelineController {
                 TimelineEventBody::Settled => {
                     settled = true;
                 }
+                TimelineEventBody::BucketChanged { bucket } => {
+                    settled = *bucket == ShelfBucket::Settled;
+                }
                 TimelineEventBody::DriverSwitched { driver } => {
                     current_driver = driver.clone();
                     self.driver_profiles
@@ -535,7 +555,6 @@ impl TimelineController {
                 | TimelineEventBody::AssistantDelta { .. }
                 | TimelineEventBody::GateRequested { .. }
                 | TimelineEventBody::WorkerMailReceived { .. }
-                | TimelineEventBody::BucketChanged { .. }
                 | TimelineEventBody::ThreadRotated { .. } => {}
             }
         }
@@ -686,7 +705,7 @@ impl TimelineController {
                 self.active_notice = Some(UiNotice::info(format!("Committed {short}.")));
                 Ok(())
             }
-            _ => Ok(()),
+            other => Err(self.record_unexpected_response(other)),
         }
     }
 
@@ -702,7 +721,7 @@ impl TimelineController {
                     Some(UiNotice::info(format!("Pushed {branch} to {remote}.")));
                 Ok(())
             }
-            _ => Ok(()),
+            other => Err(self.record_unexpected_response(other)),
         }
     }
 
@@ -722,12 +741,19 @@ impl TimelineController {
         };
         match self.send_checked(&env, cmd).await? {
             RpcResponse::PullRequestOpened { pr_url } => {
+                self.base.active_pr_url = Some(pr_url.clone());
                 self.active_pr_url = Some(pr_url.clone());
                 self.active_notice = Some(UiNotice::info(format!("Opened PR {pr_url}.")));
                 Ok(())
             }
-            _ => Ok(()),
+            other => Err(self.record_unexpected_response(other)),
         }
+    }
+
+    fn record_unexpected_response(&mut self, other: RpcResponse) -> UiNotice {
+        let notice = UiNotice::error(format!("Unexpected response: {other:?}"));
+        self.active_notice = Some(notice.clone());
+        notice
     }
 
     async fn resolve_gate(

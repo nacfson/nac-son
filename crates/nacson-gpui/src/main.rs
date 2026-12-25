@@ -56,14 +56,14 @@ fn main() -> ExitCode {
         {
             Ok(Ok(client)) => (client, None),
             Ok(Err(err)) => (
-                LocalDaemonClient::disconnected(socket_path.clone()),
+                LocalDaemonClient::connect_retrying(socket_path.clone()),
                 Some(UiNotice::warning(format!(
                     "Daemon socket {} unavailable ({err}) — running offline.",
                     socket_path.display()
                 ))),
             ),
             Err(_) => (
-                LocalDaemonClient::disconnected(socket_path.clone()),
+                LocalDaemonClient::connect_retrying(socket_path.clone()),
                 Some(UiNotice::warning(format!(
                     "Timed out connecting to {} — running offline.",
                     socket_path.display()
@@ -93,7 +93,7 @@ fn main() -> ExitCode {
                 ..Default::default()
             };
 
-            let opening = cx.open_window(options, move |_window, cx| {
+            let opening = cx.open_window(options, move |window, cx| {
                 let entity = cx.new(|cx| {
                     WorkspaceView::new(
                         Arc::clone(&client),
@@ -103,6 +103,8 @@ fn main() -> ExitCode {
                         cx,
                     )
                 });
+                let focus_handle = gpui::Focusable::focus_handle(entity.read(cx), cx);
+                window.focus(&focus_handle, cx);
                 let weak = entity.downgrade();
                 cx.on_window_closed(move |cx, window_id| {
                     let _ = weak.update(cx, |view, cx| {

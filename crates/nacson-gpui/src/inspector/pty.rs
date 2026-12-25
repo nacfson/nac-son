@@ -204,7 +204,7 @@ impl TerminalGridAdapter {
         let shrinking_history = max_scrolling_history < self.max_scrolling_history;
         let dims = PtyDimensions { cols, rows };
 
-        // Shrink scrolling history before resizing whenever wider cols or taller rows lower the budget.
+        // alacritty_terminal 0.26 Term::set_options calls Grid::update_history synchronously before Term::resize allocates new rows.
         if shrinking_history {
             self.term.set_options(config);
             self.term.resize(dims);
