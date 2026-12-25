@@ -12,6 +12,7 @@ path = "src/main.rs"
 arc-swap.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 nacson-core = { path = "../nacson-core" }
+nacson-oracle = { path = "../nacson-oracle" }
 nacson-proto = { path = "../nacson-proto" }
 nacson-ssh = { path = "../nacson-ssh" }
 nacson-vcs-pty = { path = "../nacson-vcs-pty" }

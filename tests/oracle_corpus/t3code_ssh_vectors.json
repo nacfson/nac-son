@@ -1,0 +1,272 @@
+{
+  "schema_version": 1,
+  "source_repo": "pingdotgg/t3code@1c9f390",
+  "cases": [
+    {
+      "id": "config_host_equals_syntax",
+      "source": "config.test.ts",
+      "kind": "discover_ssh_hosts",
+      "config": "# top comment\nHost=equalsbox\n  HostName=192.0.2.10\n  User alice # trailing comment\n  Port=2202\n  IdentityFile \"/path with space/key\\\"1\"\nHost wild-* !skipme exactbox\n  HostName 192.0.2.20\nMatch host ignored-match\n  HostName 192.0.2.99\n",
+      "expected": {
+        "hosts": [
+          {
+            "alias": "equalsbox",
+            "hostname": "192.0.2.10",
+            "user": "alice",
+            "port": 2202,
+            "identity_files": [
+              "/path with space/key\"1"
+            ],
+            "source": "Config"
+          },
+          {
+            "alias": "exactbox",
+            "hostname": "192.0.2.20",
+            "user": null,
+            "port": null,
+            "identity_files": [],
+            "source": "Config"
+          }
+        ]
+      }
+    },
+    {
+      "id": "config_include_globs",
+      "source": "config.test.ts",
+      "kind": "discover_ssh_hosts",
+      "files": {
+        "config.d/01-first.conf": "Host prodbox\n  HostName 198.51.100.10\n  User deploy\n  Port 2210\n  IdentityFile \"/keys/first key\"\n",
+        "config.d/02-second.conf": "Host prodbox stagingbox\n  HostName 198.51.100.20\n  User fallback\n  Port 2220\n  IdentityFile \"/keys/second key\"\n"
+      },
+      "config": "Include config.d/*.conf\nHost prodbox\n  HostName 198.51.100.99\n  IdentityFile \"/keys/main key\"\n",
+      "expected": {
+        "hosts": [
+          {
+            "alias": "prodbox",
+            "hostname": "198.51.100.10",
+            "user": "deploy",
+            "port": 2210,
+            "identity_files": [
+              "/keys/first key",
+              "/keys/second key",
+              "/keys/main key"
+            ],
+            "source": "Config"
+          },
+          {
+            "alias": "stagingbox",
+            "hostname": "198.51.100.20",
+            "user": "fallback",
+            "port": 2220,
+            "identity_files": [
+              "/keys/second key"
+            ],
+            "source": "Config"
+          }
+        ]
+      }
+    },
+    {
+      "id": "config_blocked_0000_include_dir",
+      "source": "config.test.ts",
+      "kind": "discover_ssh_hosts",
+      "blocked_dirs": [
+        "blocked"
+      ],
+      "config": "Include blocked/*.conf\nInclude missing/*.conf\nHost survivingbox\n  HostName 192.0.2.42\n  User ops\n  Port 2222\n",
+      "expected": {
+        "hosts": [
+          {
+            "alias": "survivingbox",
+            "hostname": "192.0.2.42",
+            "user": "ops",
+            "port": 2222,
+            "identity_files": [],
+            "source": "Config"
+          }
+        ]
+      }
+    },
+    {
+      "id": "known_hosts_brackets_and_hashed",
+      "source": "config.test.ts",
+      "kind": "known_hosts",
+      "lines": [
+        "|1|hashedsalt=|hashedhost= ssh-ed25519 AAAAC3",
+        "[bastion.example.com]:2222,plain.example.com ssh-ed25519 AAAAC3",
+        "*.wildcard.example.com,?.single.example.com,!negated.example.com ssh-ed25519 AAAAC3",
+        "@cert-authority *.example.com ssh-ed25519 AAAAC3",
+        "# comment line"
+      ],
+      "expected": {
+        "hosts": [
+          {
+            "alias": "bastion.example.com",
+            "port": 2222,
+            "source": "KnownHosts"
+          },
+          {
+            "alias": "plain.example.com",
+            "port": null,
+            "source": "KnownHosts"
+          }
+        ]
+      }
+    },
+    {
+      "id": "command_stderr_tail_4000_chars",
+      "source": "command.test.ts",
+      "kind": "stderr_tail",
+      "prefix_ascii": "x",
+      "prefix_count": 600,
+      "tail_utf8_char": "é",
+      "tail_count": 4000,
+      "max_chars": 4000,
+      "short_input": "short stderr",
+      "expected": {
+        "char_count": 4000,
+        "byte_len": 8000,
+        "starts_with_tail_char": true,
+        "all_tail_char": true,
+        "short_preserved": "short stderr",
+        "matches_expected_tail": true
+      }
+    },
+    {
+      "id": "tunnel_multi_alias_server_runtime_reuse",
+      "source": "tunnel.test.ts",
+      "kind": "tunnel_runtime_reuse",
+      "runtimes": [
+        {
+          "node_id": "node-prod-1",
+          "port": 3773,
+          "boot_id": "boot-prod-1",
+          "pid": 4242,
+          "proc_start_ticks": 98765
+        },
+        {
+          "node_id": "node-stale-2",
+          "port": 3774,
+          "boot_id": "boot-prod-1",
+          "pid": 5252,
+          "proc_start_ticks": 12345
+        }
+      ],
+      "live_probes": {
+        "4242": {
+          "boot_id": "boot-prod-1",
+          "proc_start_ticks": 98765
+        },
+        "5252": {
+          "boot_id": "boot-prod-1",
+          "proc_start_ticks": 99999
+        }
+      },
+      "alias_lookups": [
+        {
+          "alias": "prod-a",
+          "node_id": "node-prod-1"
+        },
+        {
+          "alias": "prod-b",
+          "node_id": "node-prod-1"
+        },
+        {
+          "alias": "stale-box",
+          "node_id": "node-stale-2"
+        }
+      ],
+      "expected": {
+        "resolved": {
+          "prod-a": {
+            "node_id": "node-prod-1",
+            "port": 3773,
+            "pid": 4242
+          },
+          "prod-b": {
+            "node_id": "node-prod-1",
+            "port": 3773,
+            "pid": 4242
+          },
+          "stale-box": null
+        }
+      }
+    },
+    {
+      "id": "peer_links_probe_timeout_and_single_use_token",
+      "source": "PeerLinks.test.ts",
+      "kind": "peer_links",
+      "hosts": [
+        "127.0.0.1",
+        "127.0.0.1:3773",
+        "::1",
+        "[::1]:3773",
+        "localhost",
+        "localhost:3773",
+        "100.64.0.12",
+        "zot.tailnet.ts.net"
+      ],
+      "peer_node_id": "node-peer-1",
+      "expected": {
+        "probe_timeouts_ms": {
+          "127.0.0.1": 3000,
+          "127.0.0.1:3773": 3000,
+          "::1": 3000,
+          "[::1]:3773": 3000,
+          "localhost": 3000,
+          "localhost:3773": 3000,
+          "100.64.0.12": 10000,
+          "zot.tailnet.ts.net": 10000
+        },
+        "token_hex_len": 64,
+        "first_redeem_ok": true,
+        "is_paired_after_redeem": true,
+        "replay_redeem_error": "invalid_pairing_token"
+      }
+    },
+    {
+      "id": "config_readconf_single_quote_and_case_sensitivity",
+      "source": "proptest_openssh_10_0p2",
+      "kind": "discover_ssh_hosts",
+      "config": "Host SKIPCASE\n  User wrongcaseuser\n  IdentityFile '/tmp/0\\\\sub dir/a_key'\nHost * !SKIPCASE\n  User fallbackuser\nHost skipcase\n  Port 2245\n",
+      "expected": {
+        "hosts": [
+          {
+            "alias": "SKIPCASE",
+            "hostname": null,
+            "user": "wrongcaseuser",
+            "port": null,
+            "identity_files": [
+              "/tmp/0\\sub dir/a_key"
+            ],
+            "source": "Config"
+          },
+          {
+            "alias": "skipcase",
+            "hostname": null,
+            "user": "fallbackuser",
+            "port": 2245,
+            "identity_files": [],
+            "source": "Config"
+          }
+        ]
+      }
+    },
+    {
+      "id": "linked_snapshot_hash_divergent_window_catch",
+      "source": "PeerLinks.test.ts",
+      "kind": "linked_snapshot_hash",
+      "seq": 42,
+      "env_id": "local",
+      "thread_id": "th-42",
+      "title_a": "window-alpha",
+      "title_b": "window-beta",
+      "expected": {
+        "same_last_seq": 42,
+        "etag_format_valid": true,
+        "same_input_deterministic": true,
+        "linked_snapshot_hash_equal": false
+      }
+    }
+  ]
+}

@@ -154,26 +154,17 @@ pub fn split_ssh_config_tokens(line: &str) -> Vec<String> {
                         _ => token.push(ch),
                     }
                 }
-                Some('"') => match ch {
-                    '"' => quote = None,
+                Some(q) => match ch {
+                    c if c == q => quote = None,
                     '\\' => match chars.peek().copied() {
                         Some(next @ ('\\' | '"' | '\'')) => {
                             chars.next();
                             token.push(next);
                         }
-                        Some(_) => token.push('\\'),
-                        None => token.push('\\'),
+                        Some(_) | None => token.push('\\'),
                     },
                     _ => token.push(ch),
                 },
-                Some('\'') => {
-                    if ch == '\'' {
-                        quote = None;
-                    } else {
-                        token.push(ch);
-                    }
-                }
-                Some(_) => unreachable!(),
             }
         }
 
@@ -550,10 +541,10 @@ fn matches_host_list(patterns: &[String], alias: &str) -> bool {
     let mut positive_match = false;
     for pat in patterns {
         if let Some(negated) = pat.strip_prefix('!') {
-            if !negated.is_empty() && wildcard_match(negated, alias, true) {
+            if !negated.is_empty() && wildcard_match(negated, alias, false) {
                 return false;
             }
-        } else if wildcard_match(pat, alias, true) {
+        } else if wildcard_match(pat, alias, false) {
             positive_match = true;
         }
     }

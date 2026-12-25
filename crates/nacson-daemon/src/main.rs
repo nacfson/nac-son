@@ -1,3 +1,5 @@
+mod shadow_ssh;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -11,6 +13,9 @@ enum CliAction {
     Run {
         config: DaemonConfig,
         listen_addr: SocketAddr,
+    },
+    ShadowSshConfigCheck {
+        ssh_dir: PathBuf,
     },
     Help,
     Version,
@@ -32,6 +37,19 @@ fn main() {
         }
         CliAction::Version => {
             println!("nacsond {}", env!("CARGO_PKG_VERSION"));
+        }
+        CliAction::ShadowSshConfigCheck { ssh_dir } => {
+            let report = match shadow_ssh::run_shadow_ssh_config_check(&ssh_dir) {
+                Ok(report) => report,
+                Err(err) => {
+                    eprintln!("nacsond: {err}");
+                    std::process::exit(1);
+                }
+            };
+            print!("{}", shadow_ssh::format_report(&report));
+            if !report.diff_clusters.is_empty() {
+                std::process::exit(1);
+            }
         }
         CliAction::Run {
             config,
@@ -96,6 +114,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut socket_path: Option<PathBuf> = None;
     let mut listen_raw: Option<String> = None;
     let mut environment_id: Option<String> = None;
+    let mut shadow_ssh_check = false;
+    let mut ssh_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -103,6 +123,13 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         match arg {
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
+            "--shadow-ssh-config-check" => {
+                shadow_ssh_check = true;
+            }
+            "--ssh-dir" => {
+                i += 1;
+                ssh_dir = Some(PathBuf::from(next_value(args, i, "--ssh-dir")?));
+            }
             "--state-dir" => {
                 i += 1;
                 state_dir = Some(PathBuf::from(next_value(args, i, "--state-dir")?));
@@ -124,6 +151,26 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
         }
         i += 1;
+    }
+
+    if shadow_ssh_check {
+        if state_dir.is_some()
+            || socket_path.is_some()
+            || listen_raw.is_some()
+            || environment_id.is_some()
+        {
+            return Err(
+                "--shadow-ssh-config-check cannot be combined with daemon server flags".to_owned(),
+            );
+        }
+        let dir = match ssh_dir {
+            Some(dir) => dir,
+            None => default_ssh_dir()?,
+        };
+        return Ok(CliAction::ShadowSshConfigCheck { ssh_dir: dir });
+    }
+    if ssh_dir.is_some() {
+        return Err("--ssh-dir requires --shadow-ssh-config-check".to_owned());
     }
 
     let listen_str = listen_raw.as_deref().unwrap_or(DEFAULT_LISTEN);
@@ -169,9 +216,16 @@ fn default_state_dir() -> PathBuf {
     PathBuf::from(".nacson-state")
 }
 
+fn default_ssh_dir() -> Result<PathBuf, String> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".ssh"))
+        .ok_or_else(|| "HOME environment variable is unset".to_owned())
+}
+
 fn print_usage() {
     println!(
-        "Usage: nacsond [--state-dir <DIR>] [--socket-path <PATH>] [--listen <IP:PORT>] [--environment-id <ID>]"
+        "Usage: nacsond [--state-dir <DIR>] [--socket-path <PATH>] [--listen <IP:PORT>] [--environment-id <ID>] | --shadow-ssh-config-check [--ssh-dir <DIR>]"
     );
 }
 
@@ -184,6 +238,29 @@ mod tests {
         let args = vec!["--listen".into(), "0.0.0.0:3773".into()];
         let err = parse_cli_args(&args).unwrap_err();
         assert!(err.contains("non-loopback"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn cli_parses_shadow_ssh_config_check_and_rejects_mixed_flags() {
+        let args = vec![
+            "--shadow-ssh-config-check".into(),
+            "--ssh-dir".into(),
+            "/tmp/fake-ssh".into(),
+        ];
+        assert_eq!(
+            parse_cli_args(&args).unwrap(),
+            CliAction::ShadowSshConfigCheck {
+                ssh_dir: PathBuf::from("/tmp/fake-ssh"),
+            }
+        );
+        let mixed = vec![
+            "--shadow-ssh-config-check".into(),
+            "--listen".into(),
+            "127.0.0.1:3773".into(),
+        ];
+        assert!(parse_cli_args(&mixed).is_err());
+        let orphan_dir = vec!["--ssh-dir".into(), "/tmp/fake-ssh".into()];
+        assert!(parse_cli_args(&orphan_dir).is_err());
     }
 
     #[test]
