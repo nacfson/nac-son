@@ -304,10 +304,19 @@ enum CodexStage {
 }
 
 pub fn resolve_native_codex_binary(binary: &str) -> PathBuf {
+    let path_var = std::env::var_os("PATH");
+    resolve_native_codex_binary_with_path(binary, path_var.as_deref())
+}
+
+fn resolve_native_codex_binary_with_path(
+    binary: &str,
+    path_var: Option<&std::ffi::OsStr>,
+) -> PathBuf {
     let candidate = Path::new(binary);
-    let initial = if candidate.components().count() > 1 {
+    let from_path_lookup = candidate.components().count() <= 1;
+    let initial = if !from_path_lookup {
         candidate.to_path_buf()
-    } else if let Some(found) = find_executable_in_path(binary) {
+    } else if let Some(found) = path_var.and_then(|p| find_executable_in_path_var(binary, p)) {
         found
     } else {
         return PathBuf::from(binary);
@@ -323,6 +332,9 @@ pub fn resolve_native_codex_binary(binary: &str) -> PathBuf {
             .and_then(|n| n.to_str())
             != Some("bin")
     {
+        if from_path_lookup && is_executable_native_binary(&initial) {
+            return initial;
+        }
         return PathBuf::from(binary);
     }
 
@@ -338,10 +350,18 @@ pub fn resolve_native_codex_binary(binary: &str) -> PathBuf {
 }
 
 pub fn resolve_native_codex_binary_strict(binary: &str) -> Result<PathBuf, DriverError> {
-    let resolved = resolve_native_codex_binary(binary);
+    let path_var = std::env::var_os("PATH");
+    resolve_native_codex_binary_strict_with_path(binary, path_var.as_deref())
+}
+
+fn resolve_native_codex_binary_strict_with_path(
+    binary: &str,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, DriverError> {
+    let resolved = resolve_native_codex_binary_with_path(binary, path_var);
     let candidate = Path::new(binary);
     let check_path = if candidate.components().count() == 1 && resolved == candidate {
-        match find_executable_in_path(binary) {
+        match path_var.and_then(|p| find_executable_in_path_var(binary, p)) {
             Some(found) => found,
             None => {
                 return Err(DriverError::Io(std::io::Error::new(
@@ -351,7 +371,7 @@ pub fn resolve_native_codex_binary_strict(binary: &str) -> Result<PathBuf, Drive
             }
         }
     } else {
-        resolved.clone()
+        resolved
     };
 
     if check_path.is_file() && !is_executable_native_binary(&check_path) {
@@ -363,7 +383,7 @@ pub fn resolve_native_codex_binary_strict(binary: &str) -> Result<PathBuf, Drive
             ),
         )));
     }
-    Ok(resolved)
+    Ok(check_path)
 }
 
 fn find_native_codex_in_pkg(pkg_root: &Path) -> Option<PathBuf> {
@@ -409,11 +429,6 @@ fn find_native_codex_in_pkg(pkg_root: &Path) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn find_executable_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    find_executable_in_path_var(binary, &path_var)
 }
 
 fn find_executable_in_path_var(binary: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
@@ -577,6 +592,64 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(find_executable_in_path_var("codex", &mixed), Some(abs_bin));
+    }
+
+    #[test]
+    fn resolve_native_codex_binary_strict_returns_absolute_elf_and_skips_unsafe_path_segments() {
+        let dir = tempdir().unwrap();
+        let abs_dir = dir.path().join("abs-bin");
+        let abs_bin = abs_dir.join("codex");
+        write_exec(&abs_bin, b"\x7fELFabs-codex");
+
+        let leading_empty = std::env::join_paths([
+            std::path::PathBuf::from(""),
+            abs_dir.clone(),
+        ])
+        .unwrap();
+        let resolved_empty =
+            resolve_native_codex_binary_strict_with_path("codex", Some(&leading_empty)).unwrap();
+        assert_eq!(resolved_empty, abs_bin);
+        assert!(resolved_empty.is_absolute());
+        assert_ne!(resolved_empty, Path::new("codex"));
+        assert_ne!(resolved_empty, Path::new("./codex"));
+        assert_eq!(
+            resolve_native_codex_binary_with_path("codex", Some(&leading_empty)),
+            abs_bin
+        );
+
+        let leading_rel = std::env::join_paths([
+            std::path::PathBuf::from("./rel"),
+            std::path::PathBuf::from("."),
+            abs_dir,
+        ])
+        .unwrap();
+        let resolved_rel =
+            resolve_native_codex_binary_strict_with_path("codex", Some(&leading_rel)).unwrap();
+        assert_eq!(resolved_rel, abs_bin);
+        assert!(resolved_rel.is_absolute());
+
+        let unsafe_only = std::ffi::OsStr::new(":.:./rel");
+        let err = resolve_native_codex_binary_strict_with_path("codex", Some(unsafe_only))
+            .expect_err("unsafe PATH segments alone must not resolve bare codex");
+        assert!(matches!(
+            err,
+            DriverError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound
+        ));
+
+        let script_dir = dir.path().join("script-bin");
+        let script_bin = script_dir.join("codex");
+        write_exec(&script_bin, b"#!/bin/sh\necho pwned\n");
+        let script_path = std::env::join_paths([
+            std::path::PathBuf::from(""),
+            script_dir,
+        ])
+        .unwrap();
+        let script_err = resolve_native_codex_binary_strict_with_path("codex", Some(&script_path))
+            .expect_err("non-ELF script in absolute PATH must be rejected");
+        assert!(matches!(
+            script_err,
+            DriverError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData
+        ));
     }
 
     #[tokio::test]
