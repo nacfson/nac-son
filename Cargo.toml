@@ -4,6 +4,7 @@ members = [
     "crates/nacson-proto",
     "crates/nacson-oracle",
     "crates/nacson-core",
+    "crates/nacson-vcs-pty",
 ]
 
 [workspace.package]
@@ -16,6 +17,8 @@ arc-swap = "1"
 blake3 = "1"
 bytes = "1"
 flate2 = "1"
+gix = { version = "0.91", default-features = false, features = ["sha1", "status"] }
+portable-pty = "0.9"
 postcard = { version = "1", features = ["alloc"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
