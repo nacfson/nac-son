@@ -12,12 +12,15 @@ version = "0.1.0"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+arc-swap = "1"
 blake3 = "1"
 bytes = "1"
 flate2 = "1"
 postcard = { version = "1", features = ["alloc"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
 zstd = "0.13"
