@@ -189,3 +189,45 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_bash_gating_rejects_rg_hostname_bin() {
+        let mut parser = ClaudeStreamParser::new();
+
+        for (call_id, cmd, expected_gate) in [
+            (
+                "c1",
+                "rg --hostname-bin=id --hyperlink-format='file://{host}{path}' --color=always -H -n edition Cargo.toml",
+                true,
+            ),
+            ("c2", "rg --hostname-bin id Cargo.toml", true),
+            ("c3", "rg -n ThreadId crates", false),
+        ] {
+            let line = json!({
+                "type": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "id": call_id,
+                        "name": "Bash",
+                        "input": { "command": cmd }
+                    }]
+                }
+            })
+            .to_string();
+            let events = parser.parse_line(&line).unwrap();
+            assert_eq!(
+                events,
+                vec![DriverEvent::ToolCallRequested {
+                    call_id: call_id.to_owned(),
+                    command_or_tool: cmd.to_owned(),
+                    requires_gate: expected_gate,
+                }]
+            );
+        }
+    }
+}

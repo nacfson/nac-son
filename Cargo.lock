@@ -1560,6 +1560,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "gix",
+ "libc",
  "nacson-oracle",
  "nacson-proto",
  "portable-pty",

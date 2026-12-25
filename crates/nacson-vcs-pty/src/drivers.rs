@@ -3,6 +3,8 @@ mod claude;
 mod codex;
 mod framing;
 
+pub use codex::resolve_native_codex_binary;
+
 use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
@@ -20,6 +22,7 @@ use tokio::task::JoinHandle;
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_STDERR_TAIL_BYTES: usize = 16 * 1024;
 const EXIT_GRACE_DURATION: Duration = Duration::from_millis(250);
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DriverEvent {
@@ -98,7 +101,7 @@ impl AgentProviderDriver for AcpStdioDriver {
         let cwd_owned = cwd.to_path_buf();
         let prompt_owned = prompt.to_owned();
         spawn_process_turn(
-            &self.binary,
+            Path::new(&self.binary),
             &self.args,
             cwd,
             move |stdout, stdin| async move {
@@ -139,9 +142,14 @@ impl AgentProviderDriver for ClaudeStreamJsonDriver {
         ]
         .map(ToOwned::to_owned);
         let prompt_owned = prompt.to_owned();
-        spawn_process_turn(&self.binary, &args, cwd, move |stdout, stdin| async move {
-            claude::run_claude_turn(stdout, stdin, &prompt_owned, events_tx).await
-        })
+        spawn_process_turn(
+            Path::new(&self.binary),
+            &args,
+            cwd,
+            move |stdout, stdin| async move {
+                claude::run_claude_turn(stdout, stdin, &prompt_owned, events_tx).await
+            },
+        )
     }
 }
 
@@ -167,9 +175,10 @@ impl AgentProviderDriver for CodexAppServerDriver {
         events_tx: mpsc::Sender<DriverEvent>,
     ) -> Result<Box<dyn ActiveDriverTurn>, DriverError> {
         let args = ["app-server".to_owned()];
+        let binary = codex::resolve_native_codex_binary(&self.binary);
         let cwd_owned = cwd.to_path_buf();
         let prompt_owned = prompt.to_owned();
-        spawn_process_turn(&self.binary, &args, cwd, move |stdout, stdin| async move {
+        spawn_process_turn(&binary, &args, cwd, move |stdout, stdin| async move {
             codex::run_codex_turn(stdout, stdin, &cwd_owned, &prompt_owned, events_tx).await
         })
     }
@@ -199,6 +208,7 @@ impl Drop for ProcessTurn {
             task.abort();
         }
         if let Some(mut child) = self.child.take() {
+            crate::kill_process_group(child.id());
             let _ = child.start_kill();
         }
     }
@@ -216,12 +226,11 @@ impl ActiveDriverTurn for ProcessTurn {
             let _ = task.await;
         }
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            crate::kill_and_reap_child(&mut child).await;
         }
-        if let Some(task) = self.stderr_task.take() {
+        if let Some(mut task) = self.stderr_task.take() {
             task.abort();
-            let _ = task.await;
+            let _ = tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut task).await;
         }
         Ok(())
     }
@@ -237,17 +246,20 @@ impl ActiveDriverTurn for ProcessTurn {
         let (status, forced_stop) = if let Some(mut child) = self.child.take() {
             match tokio::time::timeout(EXIT_GRACE_DURATION, child.wait()).await {
                 Ok(res) => (Some(res?), false),
-                Err(_) => {
-                    let _ = child.kill().await;
-                    (Some(child.wait().await?), true)
-                }
+                Err(_) => (crate::kill_and_reap_child(&mut child).await, true),
             }
         } else {
             (None, false)
         };
 
-        let stderr_tail = if let Some(task) = self.stderr_task.take() {
-            task.await.unwrap_or_default()
+        let stderr_tail = if let Some(mut task) = self.stderr_task.take() {
+            match tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut task).await {
+                Ok(res) => res.unwrap_or_default(),
+                Err(_) => {
+                    task.abort();
+                    String::new()
+                }
+            }
         } else {
             String::new()
         };
@@ -275,7 +287,7 @@ impl ActiveDriverTurn for ProcessTurn {
 }
 
 fn spawn_process_turn<F, Fut>(
-    binary: &str,
+    binary: &Path,
     args: &[String],
     cwd: &Path,
     runner: F,
@@ -284,14 +296,17 @@ where
     F: FnOnce(ChildStdout, ChildStdin) -> Fut + Send + 'static,
     Fut: Future<Output = Result<(), DriverError>> + Send + 'static,
 {
-    let mut child = Command::new(binary)
-        .args(args)
+    let mut cmd = Command::new(binary);
+    cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn()?;
 
     let pid = child.id();
     let stdin = child

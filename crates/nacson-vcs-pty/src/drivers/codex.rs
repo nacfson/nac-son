@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -301,4 +301,225 @@ enum CodexStage {
     WaitInit,
     WaitThread,
     Streaming,
+}
+
+pub fn resolve_native_codex_binary(binary: &str) -> PathBuf {
+    let candidate = Path::new(binary);
+    let initial = if candidate.components().count() > 1 {
+        candidate.to_path_buf()
+    } else if let Some(found) = find_executable_in_path(binary) {
+        found
+    } else {
+        return PathBuf::from(binary);
+    };
+
+    let Ok(canonical) = std::fs::canonicalize(&initial) else {
+        return PathBuf::from(binary);
+    };
+    if canonical.file_name().and_then(|n| n.to_str()) != Some("codex.js")
+        || canonical
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            != Some("bin")
+    {
+        return PathBuf::from(binary);
+    }
+
+    let Some(pkg_root) = canonical.parent().and_then(Path::parent) else {
+        return PathBuf::from(binary);
+    };
+
+    if let Some(native) = find_native_codex_in_pkg(pkg_root) {
+        return native;
+    }
+
+    PathBuf::from(binary)
+}
+
+fn find_native_codex_in_pkg(pkg_root: &Path) -> Option<PathBuf> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let (platform_pkg, triples): (&str, &[&str]) = (
+        "codex-linux-x64",
+        &["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"],
+    );
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (platform_pkg, triples): (&str, &[&str]) = (
+        "codex-linux-arm64",
+        &["aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu"],
+    );
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let (platform_pkg, triples): (&str, &[&str]) = ("", &[]);
+
+    for triple in triples {
+        let mut candidates = vec![
+            pkg_root
+                .join("node_modules/@openai")
+                .join(platform_pkg)
+                .join("vendor")
+                .join(triple)
+                .join("bin/codex"),
+            pkg_root.join("vendor").join(triple).join("bin/codex"),
+        ];
+        if let Some(openai_dir) = pkg_root.parent() {
+            candidates.push(
+                openai_dir
+                    .join(platform_pkg)
+                    .join("vendor")
+                    .join(triple)
+                    .join("bin/codex"),
+            );
+        }
+        for path in candidates {
+            if is_executable_native_binary(&path) {
+                return Some(std::fs::canonicalize(&path).unwrap_or(path));
+            }
+        }
+    }
+    None
+}
+
+fn find_executable_in_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn is_executable_native_binary(path: &Path) -> bool {
+    if !is_executable_file(path) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut magic = [0u8; 4];
+        file.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn write_exec(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+    }
+
+    #[test]
+    fn resolve_native_codex_binary_prefers_bundled_native_elf() {
+        let dir = tempdir().unwrap();
+        let pkg = dir.path().join("lib/node_modules/@openai/codex");
+        let wrapper = pkg.join("bin/codex.js");
+        write_exec(&wrapper, b"#!/usr/bin/env node\n");
+
+        let bin_link = dir.path().join("bin/codex");
+        std::fs::create_dir_all(bin_link.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&wrapper, &bin_link).unwrap();
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let native = pkg.join(
+            "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+        );
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let native = pkg.join(
+            "node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex",
+        );
+        write_exec(&native, b"\x7fELFfake-native-codex");
+
+        let resolved = resolve_native_codex_binary(bin_link.to_str().unwrap());
+        assert_eq!(resolved, std::fs::canonicalize(&native).unwrap());
+    }
+
+    #[test]
+    fn resolve_native_codex_binary_handles_hoisted_and_non_wrapper_paths() {
+        let dir = tempdir().unwrap();
+        let openai = dir.path().join("node_modules/@openai");
+        let wrapper = openai.join("codex/bin/codex.js");
+        write_exec(&wrapper, b"#!/usr/bin/env node\n");
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let hoisted_native =
+            openai.join("codex-linux-x64/vendor/x86_64-unknown-linux-gnu/bin/codex");
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let hoisted_native =
+            openai.join("codex-linux-arm64/vendor/aarch64-unknown-linux-gnu/bin/codex");
+        write_exec(&hoisted_native, b"\x7fELFhoisted");
+
+        assert_eq!(
+            resolve_native_codex_binary(wrapper.to_str().unwrap()),
+            std::fs::canonicalize(&hoisted_native).unwrap()
+        );
+
+        let missing_dir = tempdir().unwrap();
+        let lonely_wrapper = missing_dir.path().join("codex/bin/codex.js");
+        write_exec(&lonely_wrapper, b"#!/usr/bin/env node\n");
+        assert_eq!(
+            resolve_native_codex_binary(lonely_wrapper.to_str().unwrap()),
+            lonely_wrapper
+        );
+
+        let bad_dir = tempdir().unwrap();
+        let bad_wrapper = bad_dir.path().join("codex/bin/codex.js");
+        write_exec(&bad_wrapper, b"#!/usr/bin/env node\n");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let bad_native = bad_dir.path().join(
+            "codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+        );
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let bad_native = bad_dir.path().join(
+            "codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex",
+        );
+        write_exec(&bad_native, b"#!/bin/sh\necho not-elf\n");
+        assert_eq!(
+            resolve_native_codex_binary(bad_wrapper.to_str().unwrap()),
+            bad_wrapper
+        );
+
+        let regular = bad_dir.path().join("my-codex");
+        write_exec(&regular, b"\x7fELFdirect");
+        assert_eq!(resolve_native_codex_binary(regular.to_str().unwrap()), regular);
+    }
 }
