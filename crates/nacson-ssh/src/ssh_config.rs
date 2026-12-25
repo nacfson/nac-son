@@ -306,7 +306,7 @@ pub fn discover_ssh_hosts(ssh_dir: &Path) -> Result<Vec<DiscoveredSshHost>, SshE
     let mut sections = vec![ConfigSection::global()];
     let mut active_stack = HashSet::new();
     let config_path = ssh_dir.join("config");
-    parse_config_file(&config_path, ssh_dir, 0, &mut active_stack, &mut sections);
+    parse_config_file(&config_path, ssh_dir, 0, &mut active_stack, &mut sections)?;
 
     let mut aliases = Vec::new();
     let mut seen = HashSet::new();
@@ -385,13 +385,13 @@ fn parse_config_file(
     depth: usize,
     active_stack: &mut HashSet<PathBuf>,
     sections: &mut Vec<ConfigSection>,
-) {
+) -> Result<(), SshError> {
     if depth > MAX_INCLUDE_DEPTH {
-        return;
+        return Ok(());
     }
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !active_stack.insert(canonical.clone()) {
-        return;
+        return Ok(());
     }
     let contents = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -402,15 +402,15 @@ fn parse_config_file(
             ) =>
         {
             active_stack.remove(&canonical);
-            return;
+            return Ok(());
         }
         Err(_) => {
             active_stack.remove(&canonical);
-            return;
+            return Ok(());
         }
     };
 
-    for line in contents.lines() {
+    for (line_idx, line) in contents.lines().enumerate() {
         let tokens = split_ssh_config_tokens(line);
         if tokens.is_empty() {
             continue;
@@ -425,7 +425,7 @@ fn parse_config_file(
             "include" => {
                 for pattern in args {
                     for included in expand_include_glob(pattern, ssh_dir) {
-                        parse_config_file(&included, ssh_dir, depth + 1, active_stack, sections);
+                        parse_config_file(&included, ssh_dir, depth + 1, active_stack, sections)?;
                     }
                 }
             }
@@ -434,6 +434,14 @@ fn parse_config_file(
             }
             "match" => {
                 sections.push(ConfigSection::ignored());
+            }
+            // Match OpenSSH readconf.c: single-value directives reject trailing tokens even inside ignored Match blocks.
+            "hostname" | "user" | "port" | "identityfile" if args.len() != 1 => {
+                active_stack.remove(&canonical);
+                return Err(SshError::InvalidConfig(format!(
+                    "keyword {keyword} extra arguments at end of line (line {})",
+                    line_idx + 1
+                )));
             }
             "hostname" => {
                 if let Some(sec) = sections.last_mut()
@@ -473,6 +481,7 @@ fn parse_config_file(
     }
 
     active_stack.remove(&canonical);
+    Ok(())
 }
 
 fn expand_include_glob(pattern: &str, ssh_dir: &Path) -> Vec<PathBuf> {
@@ -830,5 +839,26 @@ Match host ignored-match
             "unexpected identity_files: {:?}",
             resolved.identity_files
         );
+    }
+
+    #[test]
+    fn discover_ssh_hosts_rejects_trailing_args_on_single_value_directives() {
+        for (keyword, value) in [
+            ("HostName", "secret.one secret.two"),
+            ("User", "alice bob"),
+            ("Port", "2222 2223"),
+            ("IdentityFile", "/tmp/dir with space/id_ed25519"),
+        ] {
+            for prefix in ["Host box\n", "Match host skipped\n"] {
+                let tmp = tempfile::tempdir().unwrap();
+                fs::write(tmp.path().join("config"), format!("{prefix}  {keyword} {value}\n"))
+                    .unwrap();
+                let err = discover_ssh_hosts(tmp.path()).unwrap_err();
+                assert!(
+                    matches!(err, SshError::InvalidConfig(ref msg) if !msg.contains("secret.one") && !msg.contains("alice") && !msg.contains("2222") && !msg.contains("id_ed25519")),
+                    "expected redacted InvalidConfig for {keyword} under {prefix:?}, got {err:?}"
+                );
+            }
+        }
     }
 }

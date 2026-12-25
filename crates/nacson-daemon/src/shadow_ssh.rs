@@ -28,6 +28,7 @@ pub fn run_shadow_ssh_config_check(ssh_dir: &Path) -> Result<ShadowAuditReport, 
     let discovered =
         discover_ssh_hosts(ssh_dir).map_err(|_| "failed to inspect ssh configuration".to_owned())?;
 
+    let home = std::env::var("HOME").ok();
     let mut hosts_checked = 0usize;
     let mut clusters: BTreeMap<String, DiffFingerprint> = BTreeMap::new();
 
@@ -37,6 +38,18 @@ pub fn run_shadow_ssh_config_check(ssh_dir: &Path) -> Result<ShadowAuditReport, 
     {
         hosts_checked += 1;
         let Some(oracle_json) = run_reference_ssh_g(&host.alias, opt_cfg) else {
+            insert_diffs(
+                &mut clusters,
+                fingerprint_structural_diff(
+                    "shadow_ssh_config",
+                    &json!({ "ssh_g_exit": "ok" }),
+                    &json!({ "ssh_g_exit": "error" }),
+                ),
+            );
+            continue;
+        };
+        let Some(baseline_json) = run_reference_ssh_g(&host.alias, Some(Path::new("/dev/null")))
+        else {
             insert_diffs(
                 &mut clusters,
                 fingerprint_structural_diff(
@@ -72,7 +85,8 @@ pub fn run_shadow_ssh_config_check(ssh_dir: &Path) -> Result<ShadowAuditReport, 
             ),
         );
 
-        let (expected_explicit, actual_explicit) = explicit_discovery_pair(&host, &oracle_json);
+        let (expected_explicit, actual_explicit) =
+            explicit_discovery_pair(&host, &oracle_json, &baseline_json, home.as_deref());
         insert_diffs(
             &mut clusters,
             fingerprint_structural_diff(
@@ -110,24 +124,64 @@ fn insert_diffs(clusters: &mut BTreeMap<String, DiffFingerprint>, diffs: Vec<Dif
     }
 }
 
-fn explicit_discovery_pair(host: &DiscoveredSshHost, oracle: &Value) -> (Value, Value) {
+fn normalize_identity_path(path: &str, home: Option<&str>) -> String {
+    match (home, path.strip_prefix("~/")) {
+        (Some(home), Some(rest)) if !home.is_empty() => {
+            format!("{}/{}", home.trim_end_matches('/'), rest)
+        }
+        _ => path.to_owned(),
+    }
+}
+
+fn normalized_identity_files(value: &Value, home: Option<&str>) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|p| normalize_identity_path(p, home))
+        .collect()
+}
+
+fn explicit_discovery_pair(
+    host: &DiscoveredSshHost,
+    oracle: &Value,
+    baseline: &Value,
+    home: Option<&str>,
+) -> (Value, Value) {
     let mut expected = Map::new();
     let mut actual = Map::new();
-    if let Some(h) = &host.hostname {
+    if oracle["hostname"] != baseline["hostname"] || host.hostname.is_some() {
         expected.insert("hostname".into(), oracle["hostname"].clone());
-        actual.insert("hostname".into(), json!(h.to_ascii_lowercase()));
+        actual.insert(
+            "hostname".into(),
+            host.hostname
+                .as_deref()
+                .map(|h| json!(h.to_ascii_lowercase()))
+                .unwrap_or(Value::Null),
+        );
     }
-    if let Some(u) = &host.user {
+    if oracle["user"] != baseline["user"] || host.user.is_some() {
         expected.insert("user".into(), oracle["user"].clone());
-        actual.insert("user".into(), json!(u));
+        actual.insert(
+            "user".into(),
+            host.user.as_deref().map(|u| json!(u)).unwrap_or(Value::Null),
+        );
     }
-    if let Some(p) = host.port {
+    if oracle["port"] != baseline["port"] || host.port.is_some() {
         expected.insert("port".into(), oracle["port"].clone());
-        actual.insert("port".into(), json!(p));
+        actual.insert("port".into(), host.port.map(|p| json!(p)).unwrap_or(Value::Null));
     }
-    if !host.identity_files.is_empty() {
-        expected.insert("identity_files".into(), oracle["identity_files"].clone());
-        actual.insert("identity_files".into(), json!(host.identity_files));
+    let oracle_ids = normalized_identity_files(&oracle["identity_files"], home);
+    let baseline_ids = normalized_identity_files(&baseline["identity_files"], home);
+    if oracle_ids != baseline_ids || !host.identity_files.is_empty() {
+        let actual_ids: Vec<String> = host
+            .identity_files
+            .iter()
+            .map(|p| normalize_identity_path(p, home))
+            .collect();
+        expected.insert("identity_files".into(), json!(oracle_ids));
+        actual.insert("identity_files".into(), json!(actual_ids));
     }
     (Value::Object(expected), Value::Object(actual))
 }
@@ -284,5 +338,103 @@ Host secret-alias-alpha
                 "leaked secret {secret:?} in {formatted:?}"
             );
         }
+    }
+
+    #[test]
+    fn shadow_audit_dropped_explicit_directive_emits_redacted_cluster() {
+        let dropped = DiscoveredSshHost {
+            alias: "secret-alias-alpha".into(),
+            hostname: None,
+            user: None,
+            port: None,
+            identity_files: Vec::new(),
+            source: SshHostSource::Config,
+        };
+        let baseline = json!({
+            "hostname": "secret-alias-alpha",
+            "user": "default_user",
+            "port": 22,
+            "identity_files": ["/home/secops/.ssh/id_rsa"],
+        });
+        let oracle = json!({
+            "hostname": "corp-secret-bastion.internal",
+            "user": "secops_admin",
+            "port": 2249,
+            "identity_files": ["/home/secops/.ssh/top_secret_ed25519"],
+        });
+        let (expected, actual) =
+            explicit_discovery_pair(&dropped, &oracle, &baseline, Some("/home/secops"));
+        let diffs = fingerprint_structural_diff("shadow_ssh_config_discover", &expected, &actual);
+        let by_ptr: BTreeMap<&str, (&str, &str)> = diffs
+            .iter()
+            .map(|fp| {
+                (
+                    fp.json_pointer.as_str(),
+                    (fp.expected_type.as_str(), fp.actual_type.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            by_ptr,
+            BTreeMap::from([
+                ("/hostname", ("string", "null")),
+                ("/user", ("string", "null")),
+                ("/port", ("number", "null")),
+                ("/identity_files/0", ("string", "missing")),
+            ])
+        );
+        let report = ShadowAuditReport {
+            hosts_checked: 1,
+            diff_clusters: diffs,
+        };
+        let formatted = format_report(&report);
+        assert_eq!(
+            report.diff_clusters.len(),
+            4,
+            "expected dropped directives to emit 4 clusters, got: {formatted}"
+        );
+        for secret in [
+            "secret-alias-alpha",
+            "corp-secret-bastion.internal",
+            "secops_admin",
+            "2249",
+            "/home/secops/.ssh/top_secret_ed25519",
+            "top_secret_ed25519",
+        ] {
+            assert!(
+                !formatted.contains(secret),
+                "leaked secret {secret:?} in {formatted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_audit_normalizes_tilde_identity_paths_against_home() {
+        let host = DiscoveredSshHost {
+            alias: "alpha".into(),
+            hostname: None,
+            user: None,
+            port: None,
+            identity_files: vec!["~/.ssh/top_secret_ed25519".into()],
+            source: SshHostSource::Config,
+        };
+        let baseline = json!({
+            "hostname": "alpha",
+            "user": "default_user",
+            "port": 22,
+            "identity_files": ["/home/secops/.ssh/id_rsa"],
+        });
+        let oracle = json!({
+            "hostname": "alpha",
+            "user": "default_user",
+            "port": 22,
+            "identity_files": ["/home/secops/.ssh/top_secret_ed25519"],
+        });
+        let (expected, actual) =
+            explicit_discovery_pair(&host, &oracle, &baseline, Some("/home/secops/"));
+        assert!(
+            fingerprint_structural_diff("shadow_ssh_config_discover", &expected, &actual)
+                .is_empty()
+        );
     }
 }

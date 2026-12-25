@@ -12,6 +12,8 @@ Companion addendum to `docs/superpowers/verification/regression-rules.md` (left 
 
 - **Tilde preservation and unquoted spaces in `IdentityFile`:** OpenSSH `ssh -G` emits literal `~/...` without expanding `$HOME`, and rejects unquoted spaces in `IdentityFile` with `keyword identityfile extra arguments at end of line` (exit `255`).
 
+- **Single-argument directive trailing tokens (`readconf.c`):** OpenSSH rejects trailing unquoted arguments (`args.len() != 1`) on `HostName`, `User`, `Port`, and `IdentityFile` unconditionally during parsing, including inside ignored `Match` blocks or after an earlier duplicate directive in the same stanza. `parse_config_file` in `crates/nacson-ssh/src/ssh_config.rs` returns `Err(SshError::InvalidConfig(...))` without echoing raw config values.
+
 - **Shadow `~/.ssh/config` redaction invariant:** `nacsond --shadow-ssh-config-check` must emit only `SHADOW_SSH_HOSTS_CHECKED=<n>`, `SHADOW_SSH_DIFF_CLUSTERS=<k>`, and fixed-schema `DiffFingerprint` metadata (`hash`, `stage`, `pointer`, `expected`, `actual`). Aliases, hostnames, usernames, IPs, ports, key paths, and `ssh` stderr must never appear in stdout, stderr, or JSON pointer keys.
 
 - **Frozen vector enforcement:** Both `readconf` cluster hashes above are encoded permanently in `tests/oracle_corpus/t3code_ssh_vectors.json` under `config_readconf_single_quote_and_case_sensitivity`.

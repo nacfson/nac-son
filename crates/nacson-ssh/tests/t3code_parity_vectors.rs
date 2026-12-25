@@ -13,10 +13,10 @@ use nacson_proto::{
     ThreadKindTag, ThreadSummary,
 };
 use nacson_ssh::{
-    LaunchLockRecord, LockAcquireOutcome, PeerLinkRegistry, ServerRuntimeRecord, SshHostSource,
-    acquire_launch_lock_with_probe, discover_ssh_hosts, find_reusable_runtime_for_node,
-    parse_known_hosts_line, preserve_stderr_tail, resolve_ssh_host_with_config,
-    validate_ssh_alias,
+    LaunchLockRecord, LockAcquireOutcome, PeerLinkRegistry, ServerRuntimeRecord, SshError,
+    SshHostSource, acquire_launch_lock_with_probe, discover_ssh_hosts,
+    find_reusable_runtime_for_node, parse_known_hosts_line, preserve_stderr_tail,
+    resolve_ssh_host_with_config, validate_ssh_alias,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -317,6 +317,92 @@ fn resolved_to_json(r: &nacson_ssh::ResolvedSshHost) -> Value {
     })
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct ConfiguredFields {
+    hostname: bool,
+    user: bool,
+    port: bool,
+    identity_files: bool,
+}
+
+fn synth_stanza_matches(st: &SynthStanza, alias: &str) -> bool {
+    if st.include_negated
+        && let Some(suffix) = alias.strip_prefix("never-match-")
+        && suffix.chars().count() == 1
+    {
+        return false;
+    }
+    st.aliases.iter().any(|a| a == alias) || (st.include_wildcard && alias.starts_with("wild-"))
+}
+
+fn configured_fields_for_alias(
+    alias: &str,
+    include_stanzas: &[SynthStanza],
+    main_stanzas: &[SynthStanza],
+    has_case_sensitive_negation: bool,
+) -> ConfiguredFields {
+    let mut cfg = ConfiguredFields::default();
+    for st in include_stanzas.iter().chain(main_stanzas.iter()) {
+        if !synth_stanza_matches(st, alias) {
+            continue;
+        }
+        cfg.hostname |= st.hostname.is_some();
+        cfg.user |= st.user.is_some();
+        cfg.port |= st.port.is_some();
+        cfg.identity_files |= !st.identity_files.is_empty();
+    }
+    if has_case_sensitive_negation {
+        cfg.user = true;
+        if alias == "skipcase" {
+            cfg.port = true;
+        }
+    }
+    cfg
+}
+
+fn explicit_discovery_pair(
+    host: &nacson_ssh::DiscoveredSshHost,
+    oracle: &Value,
+    baseline: &Value,
+    configured: ConfiguredFields,
+) -> (Value, Value) {
+    let mut expected = serde_json::Map::new();
+    let mut actual = serde_json::Map::new();
+    if configured.hostname || oracle["hostname"] != baseline["hostname"] || host.hostname.is_some()
+    {
+        expected.insert("hostname".into(), oracle["hostname"].clone());
+        actual.insert(
+            "hostname".into(),
+            host.hostname
+                .as_deref()
+                .map(|h| json!(h.to_ascii_lowercase()))
+                .unwrap_or(Value::Null),
+        );
+    }
+    if configured.user || oracle["user"] != baseline["user"] || host.user.is_some() {
+        expected.insert("user".into(), oracle["user"].clone());
+        actual.insert(
+            "user".into(),
+            host.user.as_deref().map(|u| json!(u)).unwrap_or(Value::Null),
+        );
+    }
+    if configured.port || oracle["port"] != baseline["port"] || host.port.is_some() {
+        expected.insert("port".into(), oracle["port"].clone());
+        actual.insert(
+            "port".into(),
+            host.port.map(|p| json!(p)).unwrap_or(Value::Null),
+        );
+    }
+    if configured.identity_files
+        || oracle["identity_files"] != baseline["identity_files"]
+        || !host.identity_files.is_empty()
+    {
+        expected.insert("identity_files".into(), oracle["identity_files"].clone());
+        actual.insert("identity_files".into(), json!(host.identity_files));
+    }
+    (Value::Object(expected), Value::Object(actual))
+}
+
 #[derive(Debug, Clone)]
 struct SynthStanza {
     use_equals: bool,
@@ -574,28 +660,19 @@ proptest! {
                 cfg
             );
 
-            let mut expected_explicit = serde_json::Map::new();
-            let mut actual_explicit = serde_json::Map::new();
-            if let Some(h) = &host.hostname {
-                expected_explicit.insert("hostname".into(), oracle["hostname"].clone());
-                actual_explicit.insert("hostname".into(), json!(h.to_ascii_lowercase()));
-            }
-            if let Some(u) = &host.user {
-                expected_explicit.insert("user".into(), oracle["user"].clone());
-                actual_explicit.insert("user".into(), json!(u));
-            }
-            if let Some(p) = host.port {
-                expected_explicit.insert("port".into(), oracle["port"].clone());
-                actual_explicit.insert("port".into(), json!(p));
-            }
-            if !host.identity_files.is_empty() {
-                expected_explicit.insert("identity_files".into(), oracle["identity_files"].clone());
-                actual_explicit.insert("identity_files".into(), json!(host.identity_files));
-            }
+            let baseline = reference_ssh_g(&host.alias, Path::new("/dev/null"));
+            let configured = configured_fields_for_alias(
+                &host.alias,
+                &include_stanzas,
+                &main_stanzas,
+                has_case_sensitive_negation,
+            );
+            let (expected_explicit, actual_explicit) =
+                explicit_discovery_pair(host, &oracle, &baseline, configured);
             let explicit_diffs = fingerprint_structural_diff(
                 "readconf_discover_fields",
-                &Value::Object(expected_explicit),
-                &Value::Object(actual_explicit),
+                &expected_explicit,
+                &actual_explicit,
             );
             prop_assert!(
                 explicit_diffs.is_empty(),
@@ -606,6 +683,70 @@ proptest! {
             );
         }
     }
+}
+
+#[test]
+fn dropped_explicit_directive_in_discovery_produces_diff_fingerprint() {
+    let dropped = nacson_ssh::DiscoveredSshHost {
+        alias: "dropbox".into(),
+        hostname: None,
+        user: None,
+        port: None,
+        identity_files: Vec::new(),
+        source: SshHostSource::Config,
+    };
+    let baseline = json!({
+        "hostname": "dropbox",
+        "user": "defaultuser",
+        "port": 22,
+        "identity_files": ["/home/u/.ssh/id_rsa"],
+    });
+    let oracle_non_default = json!({
+        "hostname": "real.example",
+        "user": "ops",
+        "port": 2222,
+        "identity_files": ["/tmp/custom_key"],
+    });
+    let (expected, actual) = explicit_discovery_pair(
+        &dropped,
+        &oracle_non_default,
+        &baseline,
+        ConfiguredFields::default(),
+    );
+    let diffs = fingerprint_structural_diff("readconf_discover_fields", &expected, &actual);
+    let by_ptr: BTreeMap<&str, (&str, &str)> = diffs
+        .iter()
+        .map(|fp| {
+            (
+                fp.json_pointer.as_str(),
+                (fp.expected_type.as_str(), fp.actual_type.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        by_ptr,
+        BTreeMap::from([
+            ("/hostname", ("string", "null")),
+            ("/user", ("string", "null")),
+            ("/port", ("number", "null")),
+            ("/identity_files/0", ("string", "missing")),
+        ])
+    );
+
+    let (expected_same, actual_same) = explicit_discovery_pair(
+        &dropped,
+        &baseline,
+        &baseline,
+        ConfiguredFields {
+            hostname: true,
+            user: true,
+            port: true,
+            identity_files: true,
+        },
+    );
+    let same_diffs =
+        fingerprint_structural_diff("readconf_discover_fields", &expected_same, &actual_same);
+    assert_eq!(same_diffs.len(), 4);
 }
 
 #[test]
@@ -684,25 +825,24 @@ fn seeded_negative_controls() {
         "seeded bug 3 missed: recycled launch lock PID was not reclaimed"
     );
 
-    // Seeded bug 4: unquoted space in IdentityFile path rejected or flagged against intended path.
-    let bad_cfg = tmp.path().join("bad_ssh_config");
+    // Seeded bug 4: unquoted space in IdentityFile path must be rejected by both discovery and ssh -G.
+    let bad_ssh_dir = tmp.path().join("bad_ssh");
+    fs::create_dir_all(&bad_ssh_dir).unwrap();
+    let bad_cfg = bad_ssh_dir.join("config");
     fs::write(
         &bad_cfg,
         "Host spacebox\n  IdentityFile /tmp/dir with space/id_ed25519\n",
     )
     .unwrap();
-    let intended = json!({ "identity_files": ["/tmp/dir with space/id_ed25519"] });
-    let caught = match resolve_ssh_host_with_config("spacebox", Some(&bad_cfg)) {
-        Err(_) => true,
-        Ok(resolved) => !fingerprint_structural_diff(
-            "readconf_identity_space",
-            &intended,
-            &json!({ "identity_files": resolved.identity_files }),
-        )
-        .is_empty(),
-    };
     assert!(
-        caught,
-        "seeded bug 4 missed: unquoted space in IdentityFile path was silently accepted"
+        matches!(discover_ssh_hosts(&bad_ssh_dir), Err(SshError::InvalidConfig(_))),
+        "seeded bug 4 missed: discover_ssh_hosts silently accepted unquoted space in IdentityFile path"
+    );
+    assert!(
+        matches!(
+            resolve_ssh_host_with_config("spacebox", Some(&bad_cfg)),
+            Err(SshError::CommandFailed { .. })
+        ),
+        "seeded bug 4 missed: resolve_ssh_host_with_config silently accepted unquoted space in IdentityFile path"
     );
 }
