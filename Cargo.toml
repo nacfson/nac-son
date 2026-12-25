@@ -6,6 +6,7 @@ members = [
     "crates/nacson-core",
     "crates/nacson-vcs-pty",
     "crates/nacson-ssh",
+    "crates/nacson-daemon",
 ]
 
 [workspace.package]

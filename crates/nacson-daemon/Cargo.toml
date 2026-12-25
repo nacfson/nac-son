@@ -1,0 +1,32 @@
+[package]
+name = "nacson-daemon"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nacsond"
+path = "src/main.rs"
+
+[dependencies]
+arc-swap.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+nacson-core = { path = "../nacson-core" }
+nacson-proto = { path = "../nacson-proto" }
+nacson-ssh = { path = "../nacson-ssh" }
+nacson-vcs-pty = { path = "../nacson-vcs-pty" }
+postcard.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tempfile.workspace = true
+zstd.workspace = true
