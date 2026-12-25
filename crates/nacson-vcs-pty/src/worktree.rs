@@ -59,6 +59,14 @@ impl WorktreeManager {
         if dest.exists() {
             let existing = gix::open(&dest)
                 .map_err(|err| VcsError::RepoOpen(format!("{}: {err}", dest.display())))?;
+            let repo_common = std::fs::canonicalize(repo.common_dir())?;
+            let existing_common = std::fs::canonicalize(existing.common_dir())?;
+            if existing_common != repo_common {
+                return Err(VcsError::InvalidPath(format!(
+                    "worktree destination {} already belongs to a different repository",
+                    dest.display()
+                )));
+            }
             if current_branch_name(&existing).as_deref() == Some(branch) {
                 return Ok(dest);
             }
@@ -113,7 +121,7 @@ impl WorktreeManager {
     pub fn expand_file_patch(worktree_path: &Path, rel_path: &str) -> Result<String, VcsError> {
         let repo = open_repo(worktree_path)?;
         let canon_wt = std::fs::canonicalize(worktree_path)?;
-        validate_rel_path(&canon_wt, rel_path)?;
+        validate_rel_path(&canon_wt, rel_path, true)?;
 
         let has_head = repo.head_id().is_ok();
         let head_tree = if has_head {
@@ -123,17 +131,24 @@ impl WorktreeManager {
         };
 
         let disk_path = canon_wt.join(rel_path);
-        let disk_exists = std::fs::symlink_metadata(&disk_path).is_ok();
+        let disk_meta = std::fs::symlink_metadata(&disk_path).ok();
         let head_entry = head_tree
             .as_ref()
             .and_then(|tree| tree.lookup_entry_by_path(Path::new(rel_path)).ok().flatten());
 
-        if !disk_exists && head_entry.is_none() {
+        if disk_meta.is_none() && head_entry.is_none() {
             return Err(VcsError::NotFound(rel_path.to_string()));
         }
 
-        let is_untracked = head_entry.is_none() && disk_exists && !is_path_in_index(&repo, rel_path);
-        if file_or_blob_is_binary(&disk_path, disk_exists, head_entry)? {
+        let is_untracked =
+            head_entry.is_none() && disk_meta.is_some() && !is_path_in_index(&repo, rel_path);
+        if inspect_binary(
+            &disk_path,
+            disk_meta.as_ref(),
+            head_entry.map(|entry| move || inspect_head_entry(entry)),
+        )?
+        .is_binary
+        {
             return Err(VcsError::BinaryFile(rel_path.to_string()));
         }
 
@@ -293,7 +308,11 @@ fn worktree_slug(branch: &str) -> String {
     format!("{prefix}-{short_hex}")
 }
 
-fn validate_rel_path(canon_wt: &Path, rel_path: &str) -> Result<(), VcsError> {
+fn validate_rel_path(
+    canon_wt: &Path,
+    rel_path: &str,
+    check_leaf_symlink: bool,
+) -> Result<(), VcsError> {
     if rel_path.is_empty() || rel_path.starts_with('-') || rel_path.contains('\0') {
         return Err(VcsError::InvalidPath(rel_path.to_string()));
     }
@@ -324,12 +343,14 @@ fn validate_rel_path(canon_wt: &Path, rel_path: &str) -> Result<(), VcsError> {
                     "symlink ancestor rejected: {rel_path}"
                 )));
             }
-            let target = std::fs::canonicalize(&cur)
-                .map_err(|_| VcsError::InvalidPath(rel_path.to_string()))?;
-            if !target.starts_with(canon_wt) {
-                return Err(VcsError::InvalidPath(format!(
-                    "symlink escapes worktree: {rel_path}"
-                )));
+            if check_leaf_symlink {
+                let target = std::fs::canonicalize(&cur)
+                    .map_err(|_| VcsError::InvalidPath(rel_path.to_string()))?;
+                if !target.starts_with(canon_wt) {
+                    return Err(VcsError::InvalidPath(format!(
+                        "symlink escapes worktree: {rel_path}"
+                    )));
+                }
             }
         }
     }
@@ -414,26 +435,28 @@ fn build_diff_entry(
     rel_path: &str,
     is_untracked: bool,
 ) -> Result<DiffFileEntry, VcsError> {
-    validate_rel_path(canon_wt, rel_path)?;
+    // Leaf symlinks are diffed as target strings by git and never followed here.
+    validate_rel_path(canon_wt, rel_path, false)?;
     let disk_path = canon_wt.join(rel_path);
     let disk_meta = std::fs::symlink_metadata(&disk_path).ok();
     let head_entry = head_tree
         .and_then(|tree| tree.lookup_entry_by_path(Path::new(rel_path)).ok().flatten());
 
     let disk_len = disk_meta.as_ref().map(|m| m.len());
-    let head_len = head_entry
-        .as_ref()
-        .and_then(|e| e.object().ok())
-        .map(|obj| obj.data.len() as u64);
+    let check = inspect_binary(
+        &disk_path,
+        disk_meta.as_ref(),
+        head_entry.map(|entry| move || inspect_head_entry(entry)),
+    )?;
 
-    if file_or_blob_is_binary(&disk_path, disk_meta.is_some(), head_entry)? {
+    if check.is_binary {
         return Ok(DiffFileEntry {
             path: rel_path.to_string(),
             added: 0,
             removed: 0,
             capped: true,
             binary: true,
-            byte_len: disk_len.or(head_len).unwrap_or(0),
+            byte_len: disk_len.or(check.head_blob_len).unwrap_or(0),
             patch: None,
         });
     }
@@ -446,7 +469,7 @@ fn build_diff_entry(
             removed: 0,
             capped: true,
             binary: true,
-            byte_len: disk_len.or(head_len).unwrap_or(stats.byte_len),
+            byte_len: disk_len.or(check.head_blob_len).unwrap_or(stats.byte_len),
             patch: None,
         });
     }
@@ -470,25 +493,40 @@ fn build_diff_entry(
     })
 }
 
-fn file_or_blob_is_binary(
+struct BinaryCheck {
+    is_binary: bool,
+    head_blob_len: Option<u64>,
+}
+
+fn inspect_binary(
     disk_path: &Path,
-    disk_exists: bool,
-    head_entry: Option<gix::object::tree::Entry<'_>>,
-) -> Result<bool, VcsError> {
-    if disk_exists {
-        let meta = std::fs::symlink_metadata(disk_path)?;
-        if meta.file_type().is_file() && stream_file_is_binary(disk_path)? {
-            return Ok(true);
-        }
+    disk_meta: Option<&std::fs::Metadata>,
+    inspect_head: Option<impl FnOnce() -> Option<(bool, u64)>>,
+) -> Result<BinaryCheck, VcsError> {
+    if disk_meta.is_some_and(|m| m.file_type().is_file()) && stream_file_is_binary(disk_path)? {
+        return Ok(BinaryCheck {
+            is_binary: true,
+            head_blob_len: None,
+        });
     }
-    if let Some(entry) = head_entry
-        && let Ok(obj) = entry.object()
-        && obj.kind == gix::object::Kind::Blob
-        && bytes_are_binary(&obj.data)
+    if let Some(read_head) = inspect_head
+        && let Some((is_binary, len)) = read_head()
     {
-        return Ok(true);
+        return Ok(BinaryCheck {
+            is_binary,
+            head_blob_len: Some(len),
+        });
     }
-    Ok(false)
+    Ok(BinaryCheck {
+        is_binary: false,
+        head_blob_len: None,
+    })
+}
+
+fn inspect_head_entry(entry: gix::object::tree::Entry<'_>) -> Option<(bool, u64)> {
+    let obj = entry.object().ok()?;
+    let is_binary = obj.kind == gix::object::Kind::Blob && bytes_are_binary(&obj.data);
+    Some((is_binary, obj.data.len() as u64))
 }
 
 fn bytes_are_binary(data: &[u8]) -> bool {
@@ -574,9 +612,17 @@ struct DiffStreamStats {
 
 fn git_diff_command(worktree_path: &Path, rel_path: &str, no_index: bool) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
+    cmd.arg("--literal-pathspecs")
+        .arg("-C")
         .arg(worktree_path)
-        .args(["-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv"]);
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+        ]);
     if no_index {
         cmd.args(["--no-index", "--", "/dev/null", rel_path]);
     } else {
@@ -956,5 +1002,173 @@ mod tests {
             WorktreeManager::create_pull_request(dir.path(), "title", "body", Some("--base")),
             Err(VcsError::InvalidBranch(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_snapshot_allows_broken_and_escaping_leaf_symlinks_while_expand_rejects_them() {
+        let dir = tempdir().unwrap();
+        init_seed_repo(dir.path());
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "top secret\n").unwrap();
+
+        let wt =
+            WorktreeManager::create_worktree(dir.path(), &dir.path().join(".wt"), "feat/links")
+                .unwrap();
+        std::fs::write(wt.join("tracked.rs"), "pub fn updated() -> u32 { 1 }\n").unwrap();
+        std::os::unix::fs::symlink("does/not/exist", wt.join("broken_link")).unwrap();
+        std::os::unix::fs::symlink(&secret, wt.join("outside_link")).unwrap();
+        std::os::unix::fs::symlink("../outside_rel", wt.join("rel_outside_link")).unwrap();
+
+        let diffs = WorktreeManager::diff_snapshot(&wt).unwrap();
+        let paths: Vec<&str> = diffs.iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["broken_link", "outside_link", "rel_outside_link", "tracked.rs"]
+        );
+
+        for link in ["broken_link", "outside_link", "rel_outside_link"] {
+            assert!(
+                matches!(
+                    WorktreeManager::expand_file_patch(&wt, link),
+                    Err(VcsError::InvalidPath(_))
+                ),
+                "expand_file_patch must reject {link}"
+            );
+        }
+
+        std::os::unix::fs::symlink(outside.path(), wt.join("escape_dir")).unwrap();
+        let canon_wt = std::fs::canonicalize(&wt).unwrap();
+        assert!(
+            matches!(
+                validate_rel_path(&canon_wt, "escape_dir/secret.txt", false),
+                Err(VcsError::InvalidPath(msg)) if msg.contains("symlink ancestor")
+            ),
+            "ancestor symlink must remain rejected even when leaf check is skipped"
+        );
+    }
+
+    #[test]
+    fn diff_treats_colon_prefixed_paths_as_literals() {
+        let dir = tempdir().unwrap();
+        init_seed_repo(dir.path());
+        std::fs::write(dir.path().join(":(glob)*"), "v1\n").unwrap();
+        run_git(dir.path(), &["add", "--", ":(glob)*"]);
+        run_git(dir.path(), &["commit", "-m", "add magic path"]);
+
+        let wt =
+            WorktreeManager::create_worktree(dir.path(), &dir.path().join(".wt"), "feat/literal")
+                .unwrap();
+        std::fs::write(wt.join(":(glob)*"), "v2\n").unwrap();
+        std::fs::write(wt.join("tracked.rs"), "unrelated change\n").unwrap();
+
+        let expanded = WorktreeManager::expand_file_patch(&wt, ":(glob)*").unwrap();
+        assert!(expanded.contains("+v2"));
+        assert!(
+            !expanded.contains("tracked.rs"),
+            "pathspec magic leaked unrelated file into patch:\n{expanded}"
+        );
+
+        let diffs = WorktreeManager::diff_snapshot(&wt).unwrap();
+        let magic = diffs.iter().find(|d| d.path == ":(glob)*").unwrap();
+        assert_eq!(magic.added, 1);
+        assert_eq!(magic.removed, 1);
+        assert!(!magic.patch.as_deref().unwrap().contains("tracked.rs"));
+    }
+
+    #[test]
+    fn create_worktree_rejects_collision_from_different_repo_and_allows_symlink_same_repo() {
+        let repo_a = tempdir().unwrap();
+        let repo_b = tempdir().unwrap();
+        let wt_parent = tempdir().unwrap();
+        let wt_root = wt_parent.path().join("wt");
+        init_seed_repo(repo_a.path());
+        init_seed_repo(repo_b.path());
+
+        let wt_a = WorktreeManager::create_worktree(repo_a.path(), &wt_root, "feat/shared").unwrap();
+        let err = WorktreeManager::create_worktree(repo_b.path(), &wt_root, "feat/shared")
+            .expect_err("different repo must not reuse worktree");
+        assert!(
+            matches!(err, VcsError::InvalidPath(ref msg) if msg.contains("different repository")),
+            "unexpected error: {err:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_parent = tempdir().unwrap();
+            let repo_a_link = link_parent.path().join("repo-a-link");
+            std::os::unix::fs::symlink(repo_a.path(), &repo_a_link).unwrap();
+            let reused =
+                WorktreeManager::create_worktree(&repo_a_link, &wt_root, "feat/shared").unwrap();
+            assert_eq!(reused, wt_a);
+        }
+    }
+
+    #[test]
+    fn inspect_binary_reads_head_blob_at_most_once() {
+        let dir = tempdir().unwrap();
+        let text_file = dir.path().join("text.txt");
+        let bin_file = dir.path().join("bin.dat");
+        std::fs::write(&text_file, "hello\n").unwrap();
+        std::fs::write(&bin_file, [0u8, 1, 2, 3]).unwrap();
+        let text_meta = std::fs::symlink_metadata(&text_file).unwrap();
+        let bin_meta = std::fs::symlink_metadata(&bin_file).unwrap();
+
+        let text_reads = std::cell::Cell::new(0usize);
+        let text_check = inspect_binary(
+            &text_file,
+            Some(&text_meta),
+            Some(|| {
+                text_reads.set(text_reads.get() + 1);
+                Some((false, 6))
+            }),
+        )
+        .unwrap();
+        assert_eq!(text_reads.get(), 1);
+        assert!(!text_check.is_binary);
+        assert_eq!(text_check.head_blob_len, Some(6));
+
+        let bin_reads = std::cell::Cell::new(0usize);
+        let bin_check = inspect_binary(
+            &bin_file,
+            Some(&bin_meta),
+            Some(|| {
+                bin_reads.set(bin_reads.get() + 1);
+                Some((false, 4))
+            }),
+        )
+        .unwrap();
+        assert_eq!(bin_reads.get(), 0);
+        assert!(bin_check.is_binary);
+        assert_eq!(bin_check.head_blob_len, None);
+
+        let del_reads = std::cell::Cell::new(0usize);
+        let del_check = inspect_binary(
+            &dir.path().join("missing.bin"),
+            None,
+            Some(|| {
+                del_reads.set(del_reads.get() + 1);
+                Some((true, 11))
+            }),
+        )
+        .unwrap();
+        assert_eq!(del_reads.get(), 1);
+        assert!(del_check.is_binary);
+        assert_eq!(del_check.head_blob_len, Some(11));
+
+        let repo = tempdir().unwrap();
+        init_seed_repo(repo.path());
+        std::fs::write(repo.path().join("deleted.bin"), [0xff, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+            .unwrap();
+        run_git(repo.path(), &["add", "deleted.bin"]);
+        run_git(repo.path(), &["commit", "-m", "add binary"]);
+        let wt = WorktreeManager::create_worktree(repo.path(), &repo.path().join(".wt"), "feat/bin")
+            .unwrap();
+        std::fs::remove_file(wt.join("deleted.bin")).unwrap();
+        let diffs = WorktreeManager::diff_snapshot(&wt).unwrap();
+        let del = diffs.iter().find(|d| d.path == "deleted.bin").unwrap();
+        assert!(del.binary && del.capped && del.patch.is_none());
+        assert_eq!(del.byte_len, 11);
     }
 }

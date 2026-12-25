@@ -167,8 +167,23 @@ impl PtySessionHandle {
         state.ring.snapshot()
     }
 
-    pub async fn notified(&self) {
-        self.shared.notify.notified().await;
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.shared.notify.notified()
+    }
+
+    pub async fn next_paced_chunk(&self) -> Option<Vec<u8>> {
+        loop {
+            let mut notified = std::pin::pin!(self.notified());
+            // Register before inspecting state so notify_waiters() between check and await is never lost.
+            notified.as_mut().enable();
+            if let Some(chunk) = self.read_paced_chunk() {
+                return Some(chunk);
+            }
+            if self.is_closed() {
+                return self.read_paced_chunk();
+            }
+            notified.await;
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -212,6 +227,27 @@ impl Drop for PtySessionHandle {
     }
 }
 
+struct ChildReapGuard(Option<Box<dyn Child + Send + Sync>>);
+
+impl ChildReapGuard {
+    fn new(child: Box<dyn Child + Send + Sync>) -> Self {
+        Self(Some(child))
+    }
+
+    fn take(&mut self) -> Box<dyn Child + Send + Sync> {
+        self.0.take().expect("child already taken")
+    }
+}
+
+impl Drop for ChildReapGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 pub struct PtySupervisor;
 
 impl PtySupervisor {
@@ -235,10 +271,11 @@ impl PtySupervisor {
             cmd.env("TERM", "xterm-256color");
         }
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|err| PtyError::Spawn(err.to_string()))?;
+        let mut child_guard = ChildReapGuard::new(
+            pair.slave
+                .spawn_command(cmd)
+                .map_err(|err| PtyError::Spawn(err.to_string()))?,
+        );
         drop(pair.slave);
 
         let mut reader = pair
@@ -293,7 +330,7 @@ impl PtySupervisor {
             shared,
             master: Mutex::new(Some(pair.master)),
             writer: Mutex::new(Some(writer)),
-            child: Mutex::new(Some(child)),
+            child: Mutex::new(Some(child_guard.take())),
             reader_thread: Mutex::new(Some(reader_thread)),
         })
     }
@@ -369,5 +406,152 @@ mod tests {
         session.write_input(b"exit\n").unwrap();
         session.close();
         assert!(session.is_closed());
+    }
+
+    #[derive(Debug)]
+    struct MockChild {
+        kills: Arc<std::sync::atomic::AtomicUsize>,
+        waits: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl portable_pty::ChildKiller for MockChild {
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.kills.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(Self {
+                kills: Arc::clone(&self.kills),
+                waits: Arc::clone(&self.waits),
+            })
+        }
+    }
+
+    impl Child for MockChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+            Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
+        }
+
+        fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            Ok(portable_pty::ExitStatus::with_exit_code(0))
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+    }
+
+    struct CountingWaker(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn test_handle() -> PtySessionHandle {
+        let shared = Arc::new(PtyShared {
+            state: Mutex::new(PtyBufferState {
+                ring: PtyRingBuffer::new(PTY_RING_BUFFER_BYTES),
+                pending: PtyRingBuffer::new(PTY_RING_BUFFER_BYTES),
+                closed: false,
+            }),
+            credits: AtomicU32::new(0),
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
+        let mock = MockChild {
+            kills: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            waits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        PtySessionHandle {
+            shared,
+            master: Mutex::new(None),
+            writer: Mutex::new(None),
+            child: Mutex::new(Some(Box::new(mock))),
+            reader_thread: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn child_reap_guard_kills_and_reaps_only_when_not_taken() {
+        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let _guard = ChildReapGuard::new(Box::new(MockChild {
+                kills: Arc::clone(&kills),
+                waits: Arc::clone(&waits),
+            }));
+        }
+        assert_eq!(kills.load(Ordering::Relaxed), 1);
+        assert_eq!(waits.load(Ordering::Relaxed), 1);
+
+        let taken_kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let taken_waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let child = {
+            let mut guard = ChildReapGuard::new(Box::new(MockChild {
+                kills: Arc::clone(&taken_kills),
+                waits: Arc::clone(&taken_waits),
+            }));
+            guard.take()
+        };
+        assert_eq!(taken_kills.load(Ordering::Relaxed), 0);
+        assert_eq!(taken_waits.load(Ordering::Relaxed), 0);
+        drop(child);
+        assert_eq!(taken_kills.load(Ordering::Relaxed), 0);
+        assert_eq!(taken_waits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pty_notified_enable_prevents_lost_wakeup_and_next_paced_chunk_drains_on_close() {
+        let session = test_handle();
+        let waker_state = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&waker_state));
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        let mut notified = std::pin::pin!(session.notified());
+        notified.as_mut().enable();
+        assert!(session.read_paced_chunk().is_none());
+        session.grant_credits(8);
+        assert!(
+            matches!(std::future::Future::poll(notified, &mut cx), std::task::Poll::Ready(())),
+            "notify_waiters() after enable() must not lose wakeup"
+        );
+
+        let mut next = std::pin::pin!(session.next_paced_chunk());
+        assert!(matches!(
+            std::future::Future::poll(next.as_mut(), &mut cx),
+            std::task::Poll::Pending
+        ));
+        {
+            let mut state = session.shared.state.lock().unwrap();
+            state.pending.push(b"hello");
+        }
+        session.shared.notify.notify_waiters();
+        assert!(waker_state.0.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            std::future::Future::poll(next.as_mut(), &mut cx),
+            std::task::Poll::Ready(Some(b"hello".to_vec()))
+        );
+
+        session.grant_credits(8);
+        {
+            let mut state = session.shared.state.lock().unwrap();
+            state.pending.push(b"eof!");
+            state.closed = true;
+            session.shared.closed.store(true, Ordering::Release);
+        }
+        let mut final_chunk = std::pin::pin!(session.next_paced_chunk());
+        assert_eq!(
+            std::future::Future::poll(final_chunk.as_mut(), &mut cx),
+            std::task::Poll::Ready(Some(b"eof!".to_vec()))
+        );
+        let mut done = std::pin::pin!(session.next_paced_chunk());
+        assert_eq!(
+            std::future::Future::poll(done.as_mut(), &mut cx),
+            std::task::Poll::Ready(None)
+        );
     }
 }
