@@ -3,76 +3,124 @@ mod oracle_support;
 use std::collections::{HashMap, HashSet};
 
 use nacson_gpui::{
-    DiffLayoutMode, FontMode, OpenCodePlexTheme, SidebarSections, TerminalGridAdapter,
-    ThemePolarity, ThreadReferencePayload, align_hunk_lines, apply_mention_selection,
-    copy_thread_reference, default_palette_items, extract_active_at_query, filter_palette,
-    resolve_at_query_with_prs, split_prose_and_callouts,
+    DiffLayoutMode, DiffRowKind, TerminalGridAdapter, TextSegment, ThreadReferencePayload,
+    align_hunk_lines, apply_mention_selection, copy_thread_reference, default_palette_items,
+    extract_active_at_query, filter_palette, resolve_at_query_with_prs, split_prose_and_callouts,
 };
 use nacson_oracle::fingerprint_structural_diff;
 use nacson_proto::{
     EnvironmentId, Etag, GlobalThreadRef, PTY_RING_BUFFER_BYTES, ProjectId, SeqCursor, ShelfBucket,
     ThreadId, ThreadKindTag, ThreadSummary,
 };
-use oracle_support::{parse_summary, replay_gpui_controller_tape};
+use oracle_support::replay_gpui_controller_tape;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
-#[tokio::test]
-async fn gpui_state_controllers_match_t3code_client_runtime_oracle_tapes_with_zero_diff_fingerprints() {
+fn load_tapes() -> Vec<Value> {
     let doc: Value = serde_json::from_str(include_str!(
         "../../../tests/oracle_corpus/gpui_event_tapes.json"
     ))
     .unwrap();
-    for tape in doc["tapes"].as_array().unwrap() {
-        let state_json = replay_gpui_controller_tape(tape).await;
+    doc["tapes"].as_array().unwrap().clone()
+}
+
+fn find_tape<'a>(tapes: &'a [Value], id: &str) -> &'a Value {
+    tapes
+        .iter()
+        .find(|t| t["id"].as_str() == Some(id))
+        .unwrap_or_else(|| panic!("missing tape id: {id}"))
+}
+
+#[tokio::test]
+async fn gpui_state_controllers_match_t3code_client_runtime_oracle_tapes_with_zero_diff_fingerprints() {
+    for tape in load_tapes() {
+        let state_json = replay_gpui_controller_tape(&tape).await;
         let diffs =
             fingerprint_structural_diff("gpui_tape", &tape["expected_state"], &state_json);
-        assert!(diffs.is_empty(), "UI state drift fingerprints: {:?}", diffs);
+        assert!(
+            diffs.is_empty(),
+            "UI state drift fingerprints for {}: {:?}",
+            tape["id"],
+            diffs
+        );
     }
 }
 
-#[test]
-fn seeded_negative_controls() {
+#[tokio::test]
+async fn seeded_negative_controls() {
     let canary_secret = "sk-secret-canary-do-not-leak";
     let canary_pr = "https://github.com/org/private-canary/pull/99";
     let canary_prompt = "SUPER-SECRET-PROMPT-TOKEN";
+    let tapes = load_tapes();
 
-    let cases: Vec<(&str, Value, Value)> = vec![
+    let mut tape_1 = find_tape(&tapes, "stale_while_revalidate_catalog_paint").clone();
+    tape_1["summaries"][1]["bucket"] = json!("Working");
+
+    let mut tape_2 = find_tape(&tapes, "socket_drop_duplicate_seq_and_popout_isolation").clone();
+    tape_2["duplicate_replay_seqs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(99));
+
+    let mut tape_3 = find_tape(&tapes, "zotdebian_offline_fail_fast_write_rollback").clone();
+    tape_3["initial_driver"] = json!({ "kind": "CodexAppServer", "binary": canary_secret });
+    if let Some(actions) = tape_3["actions"].as_array_mut() {
+        for action in actions {
+            if action["kind"].as_str() == Some("send_prompt") {
+                action["text"] = json!(canary_prompt);
+            }
+        }
+    }
+
+    let mut tape_4 = find_tape(&tapes, "quiet_working_to_needs_you_promotion").clone();
+    tape_4["daemon_steps"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|step| step["mail"]["kind"].as_str() != Some("decision_gate"));
+
+    let mut tape_5 = find_tape(&tapes, "at_mention_cross_server_serialization_and_pr_copy").clone();
+    tape_5["pr_urls"]["local:wt-pr"] = json!(canary_pr);
+
+    let mut tape_6 = find_tape(&tapes, "utf8_hangul_emoji_plex_diff_and_pty_boundaries").clone();
+    tape_6["font_clamp_inputs"]["small"] = json!(15.5);
+
+    let cases = [
         (
             "dropped_needs_you_total",
-            json!({ "needs_you_total": 3, "needs_you": ["zotDebian:wt-1"] }),
-            json!({ "needs_you_total": 1, "needs_you": ["zotDebian:wt-1"] }),
+            find_tape(&tapes, "stale_while_revalidate_catalog_paint"),
+            tape_1,
         ),
         (
             "duplicate_seq_not_deduplicated",
-            json!({ "deduped_seqs": [1, 2, 3, 4] }),
-            json!({ "deduped_seqs": [1, 2, 2, 3, 4] }),
+            find_tape(&tapes, "socket_drop_duplicate_seq_and_popout_isolation"),
+            tape_2,
         ),
         (
             "offline_switch_driver_no_rollback",
-            json!({ "driver_after_rollback": "ClaudeStreamJson", "prompt": canary_prompt }),
-            json!({ "driver_after_rollback": "CodexAppServer", "prompt": canary_secret }),
+            find_tape(&tapes, "zotdebian_offline_fail_fast_write_rollback"),
+            tape_3,
         ),
         (
             "working_not_promoted_on_gate",
-            json!({ "after_promotion_working_count": 0, "after_promotion_needs_you_total": 2 }),
-            json!({ "after_promotion_working_count": 1, "after_promotion_needs_you_total": 1 }),
+            find_tape(&tapes, "quiet_working_to_needs_you_promotion"),
+            tape_4,
         ),
         (
             "mention_chip_version_and_pr_copy_drift",
-            json!({ "version": 1, "copied_reference": canary_pr }),
-            json!({ "version": 2, "copied_reference": "@wt-pr (local:wt-pr)" }),
+            find_tape(&tapes, "at_mention_cross_server_serialization_and_pr_copy"),
+            tape_5,
         ),
         (
             "unclamped_font_below_12px",
-            json!({ "font_clamps": { "small": 12.0 } }),
-            json!({ "font_clamps": { "small": 9.5 } }),
+            find_tape(&tapes, "utf8_hangul_emoji_plex_diff_and_pty_boundaries"),
+            tape_6,
         ),
     ];
 
     let mut primary_hashes = HashSet::new();
-    for (name, oracle, mutated) in cases {
-        let diffs = fingerprint_structural_diff("gpui_tape", &oracle, &mutated);
+    for (name, original, mutated) in cases {
+        let actual_state = replay_gpui_controller_tape(&mutated).await;
+        let diffs = fingerprint_structural_diff("gpui_tape", &original["expected_state"], &actual_state);
         assert!(
             !diffs.is_empty(),
             "seeded regression {name} escaped fingerprint_structural_diff"
@@ -97,31 +145,37 @@ fn seeded_negative_controls() {
             &diffs[0].cluster_hash[..12]
         );
     }
+}
 
-    let paper = OpenCodePlexTheme::new(ThemePolarity::Paper, FontMode::PlexSeries);
-    assert_eq!(OpenCodePlexTheme::clamp_font_px(9.5), 12.0);
-    assert_eq!(paper.chrome_font().cjk_fallback, "IBM Plex Sans KR");
-
-    let filtered = SidebarSections::partition(
-        &[
-            parse_summary(&json!({
-                "env": "local", "thread_id": "t1", "title": "one",
-                "kind": "WorktreeAgent", "bucket": "ActiveNeedsAttention",
-                "needs_gate": true, "last_seq": 10
-            })),
-            parse_summary(&json!({
-                "env": "zotDebian", "thread_id": "t2", "title": "two",
-                "kind": "WorktreeAgent", "bucket": "ActiveNeedsAttention",
-                "unread": true, "last_seq": 11
-            })),
-        ],
-        Some(&EnvironmentId::from("zotDebian")),
-    );
-    assert_eq!(filtered.needs_you_total, 2);
-    assert_eq!(filtered.needs_you.len(), 1);
+fn assert_diff_row_invariants(rows: &[nacson_gpui::AlignedDiffRow]) {
+    for row in rows {
+        match row.kind {
+            DiffRowKind::Context => {
+                assert!(row.left_line.is_some() && row.right_line.is_some());
+                assert_eq!(row.left_text, row.right_text);
+            }
+            DiffRowKind::Modified => {
+                assert!(row.left_line.is_some() && row.right_line.is_some());
+                assert!(row.left_text.is_some() && row.right_text.is_some());
+            }
+            DiffRowKind::Added => {
+                assert!(row.left_line.is_none() && row.right_line.is_some());
+                assert!(row.left_text.is_none() && row.right_text.is_some());
+            }
+            DiffRowKind::Removed => {
+                assert!(row.left_line.is_some() && row.right_line.is_none());
+                assert!(row.left_text.is_some() && row.right_text.is_none());
+            }
+        }
+    }
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
     #[test]
     fn proptest_utf8_hangul_emoji_across_gpui_boundaries(
         text in "([a-zA-Z0-9 /_\\-@.>\\n한글제목가나다라마바사🚀🔥👨‍💻🎉]{0,160})",
@@ -165,11 +219,27 @@ proptest! {
         prop_assert_eq!(unique.len(), indices.len());
         prop_assert!(indices.iter().all(|&i| i < items.len()));
 
-        let _ = split_prose_and_callouts(&text);
+        let segments = split_prose_and_callouts(&text);
+        let expected_lines = text.lines().count();
+        let actual_lines: usize = segments
+            .iter()
+            .map(|seg| match seg {
+                TextSegment::Prose(body) | TextSegment::Callout(body) => {
+                    body.split('\n').count()
+                }
+            })
+            .sum();
+        prop_assert_eq!(actual_lines, expected_lines);
+        for pair in segments.windows(2) {
+            prop_assert_ne!(
+                matches!(pair[0], TextSegment::Callout(_)),
+                matches!(pair[1], TextSegment::Callout(_))
+            );
+        }
 
         let patch = format!("@@ -1,2 +1,2 @@\n-{text}\n+{text}\n {text}\n");
-        let _ = align_hunk_lines(&patch, DiffLayoutMode::Unified);
-        let _ = align_hunk_lines(&patch, DiffLayoutMode::SideBySide);
+        assert_diff_row_invariants(&align_hunk_lines(&patch, DiffLayoutMode::Unified));
+        assert_diff_row_invariants(&align_hunk_lines(&patch, DiffLayoutMode::SideBySide));
 
         let mut term = TerminalGridAdapter::new(40, 8);
         for chunk in text.as_bytes().chunks(split_at) {

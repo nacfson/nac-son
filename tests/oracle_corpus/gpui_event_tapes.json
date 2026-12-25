@@ -117,6 +117,21 @@
           "last_seq": 4
         }
       ],
+      "revalidation_threads": [
+        { "env": "local", "thread_id": "wt-local-swr", "title": "feat/local-swr", "run_id": "run-l1" },
+        { "env": "buildBox", "thread_id": "wt-build-swr", "title": "fix/build-swr" },
+        { "env": "zotDebian", "thread_id": "wt-zot-swr", "title": "feat/zot-swr", "run_id": "run-z1" }
+      ],
+      "revalidation_mutation": {
+        "env": "zotDebian",
+        "mail": {
+          "kind": "decision_gate",
+          "env": "zotDebian",
+          "thread_id": "wt-zot-swr",
+          "gate_id": "gate-swr-1",
+          "question": "Approve remote sync?"
+        }
+      },
       "expected_state": {
         "replay_id": "paint-0000000000000001",
         "all_within_wire_budget": true,
@@ -173,6 +188,16 @@
           "settled_by_project": {
             "nac-son": ["zotDebian/wt-settled-zot"]
           }
+        },
+        "revalidation": {
+          "initial_environments": ["local", "buildBox", "zotDebian"],
+          "initial_within_budget": true,
+          "initial_needs_you_total": 0,
+          "unchanged_not_modified": true,
+          "etag_advanced_after_mutation": true,
+          "after_within_budget": true,
+          "after_environments": ["local", "buildBox", "zotDebian"],
+          "after_needs_you_total": 1
         }
       }
     },
@@ -212,9 +237,18 @@
       "clock_ms": 1700000002000,
       "initial_id": 20,
       "offline_host": "zotDebian",
+      "target_thread_id": "wt-remote",
       "gate_id": "gate-42",
+      "gate_question": "Deploy canary?",
       "initial_driver": { "kind": "ClaudeStreamJson", "binary": "claude" },
       "target_driver": { "kind": "CodexAppServer", "binary": "codex" },
+      "actions": [
+        { "name": "switch_driver", "kind": "switch_driver", "driver": { "kind": "CodexAppServer", "binary": "codex" } },
+        { "name": "approve_gate", "kind": "approve_gate", "gate_id": "gate-42", "answer": "approved" },
+        { "name": "set_pinned", "kind": "set_pinned", "pinned": true },
+        { "name": "send_prompt", "kind": "send_prompt", "text": "continue" },
+        { "name": "commit", "kind": "commit", "message": "wip" }
+      ],
       "cached_summaries": [
         {
           "env": "zotDebian",
@@ -266,50 +300,60 @@
       "kind": "working_promotion",
       "clock_ms": 1700000003000,
       "initial_id": 30,
-      "promote_gate_thread": "wt-quiet",
-      "initial_summaries": [
+      "quiet_thread_id": "wt-quiet",
+      "gate_check_thread_id": "wt-gate",
+      "daemon_threads": [
+        { "thread_id": "wt-quiet", "branch": "feat/quiet-worker", "run_id": "run-q1" },
+        { "thread_id": "wt-fail", "branch": "feat/fail", "run_id": "run-f1" },
+        { "thread_id": "wt-gate", "branch": "feat/gate", "run_id": "run-g1" },
+        { "thread_id": "wt-done", "branch": "feat/done", "run_id": "run-d1" }
+      ],
+      "quiet_ticks": [
+        { "kind": "AssistantDelta", "text": "working" },
+        { "kind": "TokenUsageRecorded", "tokens_used": 4096 }
+      ],
+      "promoted_events": [
         {
-          "env": "local",
-          "thread_id": "wt-quiet",
-          "title": "feat/quiet-worker",
-          "kind": "WorktreeAgent",
-          "project_id": "nac-son",
-          "bucket": "Working",
-          "unread": false,
-          "needs_gate": false,
-          "diff_stats": null,
-          "last_seq": 10
+          "label": "gate_requested",
+          "event": { "kind": "GateRequested", "gate_id": "g-1", "question": "Allow write?" }
         },
         {
-          "env": "zotDebian",
-          "thread_id": "wt-child",
-          "title": "fix/remote-child",
-          "kind": "WorktreeAgent",
-          "project_id": "nac-son",
-          "bucket": "Working",
-          "unread": false,
-          "needs_gate": false,
-          "diff_stats": null,
-          "last_seq": 11
+          "label": "worker_failed",
+          "event": {
+            "kind": "WorkerMailReceived",
+            "mail": { "kind": "worker_failed", "env": "local", "thread_id": "wt-fail", "reason": "boom" }
+          }
         },
         {
-          "env": "local",
-          "thread_id": "wt-unread-existing",
-          "title": "docs/existing-unread",
-          "kind": "WorktreeAgent",
-          "project_id": "nac-son",
-          "bucket": "ActiveNeedsAttention",
-          "unread": true,
-          "needs_gate": false,
-          "diff_stats": [2, 0],
-          "last_seq": 15
+          "label": "decision_gate_mail",
+          "event": {
+            "kind": "WorkerMailReceived",
+            "mail": { "kind": "decision_gate", "env": "local", "thread_id": "wt-gate", "gate_id": "g-2", "question": "Pick option" }
+          }
+        },
+        {
+          "label": "bucket_changed",
+          "event": { "kind": "BucketChanged", "bucket": "ActiveNeedsAttention" }
+        }
+      ],
+      "daemon_steps": [
+        {
+          "mail": { "kind": "worker_failed", "env": "local", "thread_id": "wt-fail", "reason": "build failed" }
+        },
+        {
+          "mail": { "kind": "decision_gate", "env": "local", "thread_id": "wt-gate", "gate_id": "gate-remote-1", "question": "Proceed with migration?" }
+        },
+        {
+          "mail": { "kind": "worker_done", "env": "local", "thread_id": "wt-done", "diff_added": 12, "diff_removed": 3, "summary": "ready" }
         }
       ],
       "expected_state": {
-        "initial_working_count": 2,
+        "initial_working_count": 4,
         "initial_visible_working": [],
-        "initial_needs_you_total": 1,
+        "initial_needs_you_total": 0,
         "quiet_affects_catalog": [false, false],
+        "after_quiet_working_count": 4,
+        "after_quiet_needs_you_total": 0,
         "promotion_affects_catalog": {
           "bucket_changed": true,
           "decision_gate_mail": true,
@@ -320,12 +364,14 @@
         "daemon_buckets": {
           "local/wt-done": { "bucket": "ActiveNeedsAttention", "needs_gate": false, "unread": true },
           "local/wt-fail": { "bucket": "ActiveNeedsAttention", "needs_gate": false, "unread": true },
-          "local/wt-gate": { "bucket": "ActiveNeedsAttention", "needs_gate": true, "unread": false }
+          "local/wt-gate": { "bucket": "ActiveNeedsAttention", "needs_gate": true, "unread": false },
+          "local/wt-quiet": { "bucket": "Working", "needs_gate": false, "unread": false }
         },
         "wt_gate_pending_gates": ["gate-remote-1"],
         "after_promotion_working_count": 1,
-        "after_promotion_needs_you_total": 2,
-        "after_promotion_needs_you_order": ["local/wt-quiet", "local/wt-unread-existing"],
+        "after_promotion_visible_working_collapsed": [],
+        "after_promotion_visible_working_expanded": ["local/wt-quiet"],
+        "after_promotion_needs_you_total": 3,
         "stale_request_generation_rejected": true
       }
     },
@@ -456,8 +502,20 @@
       "initial_id": 50,
       "hangul_unit": "한글제목",
       "emoji_unit": "👨‍💻🚀",
+      "repeat_count": 80,
+      "font_clamp_inputs": {
+        "small": 9.5,
+        "zero": 0.0,
+        "negative": -4.0,
+        "nan": "NaN",
+        "inf": "Infinity",
+        "normal": 14.5
+      },
       "diff_patch": "diff --git a/notes.md b/notes.md\n--- a/notes.md\n+++ b/notes.md\n@@ -1,4 +1,3 @@\n 헤더 🚀\n-----\n-old 한글\n+new 👨‍💻\n tail\n",
+      "cell_width_probes": ["A", "한", "한글OK", "🚀"],
       "pty_line": "한글OK\u001b[32m테스트\u001b[0m",
+      "pty_partial_credit_bytes": 4,
+      "pty_flood_bytes": 5242880,
       "expected_state": {
         "paper_theme": {
           "canvas_hex": "0xfdfcfc",
@@ -496,6 +554,12 @@
           "expanded_256k_ok": true,
           "preserved_after_capped_refresh": true
         },
+        "cell_width_probes": [
+          { "text": "A", "cursor_col": 1, "visible": "A" },
+          { "text": "한", "cursor_col": 2, "visible": "한" },
+          { "text": "한글OK", "cursor_col": 6, "visible": "한글OK" },
+          { "text": "🚀", "cursor_col": 2, "visible": "🚀" }
+        ],
         "pty": {
           "first_visible": "한글OK테스트",
           "drained_partial": 4,

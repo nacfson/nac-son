@@ -14,7 +14,7 @@ use arc_swap::ArcSwap;
 use nacson_core::{CoreCommand, CoreError, PrebuiltPayload, StateStore};
 use nacson_proto::{
     DriverKind, EnvironmentId, GlobalThreadRef, ProjectId, RpcCommand, RpcError, RpcResponse,
-    SeqCursor, ShelfBucket, ThreadId, ThreadKind, ThreadSummary, TimelinePage,
+    RunId, SeqCursor, ShelfBucket, ThreadId, ThreadKind, ThreadSummary, TimelinePage,
 };
 use nacson_ssh::{
     EnvironmentCatalog, LoopbackHttpTransport, MAX_CACHED_HISTORY_PAGES, load_environments,
@@ -494,6 +494,22 @@ impl DaemonHandle {
                     pinned: false,
                 },
                 Some((tid, wt_path)),
+            )
+            .map_err(DaemonError::Rpc)
+    }
+
+    pub fn set_test_active_run(
+        &self,
+        thread_id: &str,
+        run_id: Option<&str>,
+    ) -> Result<SeqCursor, DaemonError> {
+        self.state
+            .apply_local_and_rebuild(
+                CoreCommand::SetActiveRun {
+                    thread_id: ThreadId::from(thread_id),
+                    run_id: run_id.map(RunId::from),
+                },
+                None,
             )
             .map_err(DaemonError::Rpc)
     }

@@ -5,6 +5,7 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST="${REPO_ROOT}/Cargo.toml"
+FORBIDDEN_PATTERN='^(nacson[-_]ssh|nacson[-_]core|nacson[-_]daemon|nacson[-_]oracle|reqwest|rusqlite)([[:space:]]|$)'
 FORBIDDEN_CRATES=(
     nacson-ssh
     nacson-core
@@ -27,20 +28,21 @@ check_gpui_dependency_tree() {
         return 1
     fi
 
-    local crate
-    for crate in "${FORBIDDEN_CRATES[@]}"; do
-        if grep -Eq "(^|[^a-zA-Z0-9_-])${crate}([^a-zA-Z0-9_-]|$)" <<< "${tree_output}"; then
-            echo "error: forbidden normal dependency detected in nacson-gpui: ${crate}" >&2
-            return 1
-        fi
-    done
+    local sanitized matched
+    sanitized="$(printf '%s\n' "${tree_output}" \
+        | sed -E $'s/\x1b\\[[0-9;]*[a-zA-Z]//g' \
+        | sed -E 's/^([[:space:]│├└─|]+)//')"
+    if matched="$(grep -Em1 "${FORBIDDEN_PATTERN}" <<< "${sanitized}")"; then
+        echo "error: forbidden normal dependency detected in nacson-gpui: ${matched}" >&2
+        return 1
+    fi
     return 0
 }
 
 run_dependency_boundary_self_test() {
-    local clean_tree=$'nacson-gpui v0.1.0\n├── gpui v0.3.0\n└── nacson-proto v0.1.0'
+    local clean_tree=$'nacson-gpui v0.1.0\n├── gpui v0.3.0\n└── nacson-proto v0.1.0\nmy-nacson-ssh v0.1.0\nhelper v0.1.0 (/path/to/nacson-ssh-notes/helper)'
     if ! printf '%s\n' "${clean_tree}" | check_gpui_dependency_tree; then
-        echo "self-test failed: clean synthetic tree was rejected" >&2
+        echo "self-test failed: clean synthetic tree with lookalike/path was rejected" >&2
         exit 1
     fi
 
@@ -49,6 +51,18 @@ run_dependency_boundary_self_test() {
         synthetic_tree=$'nacson-gpui v0.1.0\n└── '"${crate}"' v0.1.0'
         if printf '%s\n' "${synthetic_tree}" | check_gpui_dependency_tree 2>/dev/null; then
             echo "self-test failed: forbidden crate ${crate} escaped boundary check" >&2
+            exit 1
+        fi
+    done
+
+    local hardened_cases=(
+        $'nacson-gpui v0.1.0\n\x1b[32mnacson-ssh v0.1.0\x1b[0m'
+        $'nacson-gpui v0.1.0\nnacson_core v0.1.0'
+        $'nacson-gpui v0.1.0\n│   ├── reqwest v0.12.0'
+    )
+    for synthetic_tree in "${hardened_cases[@]}"; do
+        if printf '%s\n' "${synthetic_tree}" | check_gpui_dependency_tree 2>/dev/null; then
+            echo "self-test failed: obfuscated forbidden dependency escaped boundary check" >&2
             exit 1
         fi
     done
@@ -75,7 +89,7 @@ if [[ $# -eq 1 ]]; then
     exit 0
 fi
 
-TREE_OUTPUT="$(cargo tree --manifest-path "${MANIFEST}" -p nacson-gpui --edges normal)"
+TREE_OUTPUT="$(cargo tree --manifest-path "${MANIFEST}" -p nacson-gpui --edges normal --target all --all-features --color never --prefix none --format '{p}')"
 printf '%s\n' "${TREE_OUTPUT}" | check_gpui_dependency_tree
 echo "GPUI_BOUNDARY_CLEAN"
 
