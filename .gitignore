@@ -1,0 +1,6 @@
+/target/
+/.worktrees/
+/.superpowers/
+/.audit/
+/decisions.tsv
+/todo.md
