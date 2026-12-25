@@ -170,20 +170,7 @@ impl WorktreeManager {
         open_repo(worktree_path)?;
         let canon_wt = std::fs::canonicalize(worktree_path)?;
         validate_rel_path(&canon_wt, rel_path, LeafSymlinkPolicy::RequireContainedTarget)?;
-        if hunk_patch.trim().is_empty() || hunk_patch.contains('\0') {
-            return Err(VcsError::InvalidPatch(rel_path.to_string()));
-        }
-
-        let mut normalized = if hunk_patch.starts_with("diff --git ")
-            || (hunk_patch.starts_with("--- ") && hunk_patch.contains("\n+++ "))
-        {
-            hunk_patch.to_owned()
-        } else {
-            format!("--- a/{rel_path}\n+++ b/{rel_path}\n{hunk_patch}")
-        };
-        if !normalized.ends_with('\n') {
-            normalized.push('\n');
-        }
+        let normalized = validate_and_synthesize_hunk_patch(rel_path, hunk_patch)?;
 
         let mut cmd = Command::new("git");
         cmd.arg("-C")
@@ -383,12 +370,155 @@ enum LeafSymlinkPolicy {
     RequireContainedTarget,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HunkRange {
+    old_start: u32,
+    old_count: u32,
+    new_start: u32,
+    new_count: u32,
+}
+
+impl HunkRange {
+    fn is_new_file(self) -> bool {
+        self.old_start == 0 && self.old_count == 0
+    }
+
+    fn is_deleted_file(self) -> bool {
+        self.new_start == 0 && self.new_count == 0
+    }
+}
+
+fn validate_and_synthesize_hunk_patch(rel_path: &str, hunk_patch: &str) -> Result<String, VcsError> {
+    if hunk_patch.trim().is_empty() || hunk_patch.contains('\0') {
+        return Err(VcsError::InvalidPatch(rel_path.to_string()));
+    }
+
+    let mut first_range: Option<HunkRange> = None;
+    let mut active: Option<(u32, u32)> = None;
+    let mut prev_was_body_op = false;
+    let mut body = String::new();
+
+    for line in hunk_patch.lines() {
+        if let Some(range) = parse_hunk_header(line) {
+            if let Some((old_rem, new_rem)) = active
+                && (old_rem != 0 || new_rem != 0)
+            {
+                return Err(VcsError::InvalidPatch(rel_path.to_string()));
+            }
+            if range.old_count == 0 && range.new_count == 0 {
+                return Err(VcsError::InvalidPatch(rel_path.to_string()));
+            }
+            if let Some(first) = first_range {
+                if first.is_new_file()
+                    || first.is_deleted_file()
+                    || range.is_new_file()
+                    || range.is_deleted_file()
+                {
+                    return Err(VcsError::InvalidPatch(rel_path.to_string()));
+                }
+            } else {
+                first_range = Some(range);
+            }
+            active = Some((range.old_count, range.new_count));
+            prev_was_body_op = false;
+            body.push_str(line);
+            body.push('\n');
+            continue;
+        }
+
+        let Some((old_rem, new_rem)) = active.as_mut() else {
+            return Err(VcsError::InvalidPatch(rel_path.to_string()));
+        };
+        if line == "\\ No newline at end of file" {
+            if !prev_was_body_op {
+                return Err(VcsError::InvalidPatch(rel_path.to_string()));
+            }
+            prev_was_body_op = false;
+        } else if line.starts_with('-') {
+            if *old_rem == 0 {
+                return Err(VcsError::InvalidPatch(rel_path.to_string()));
+            }
+            *old_rem -= 1;
+            prev_was_body_op = true;
+        } else if line.starts_with('+') {
+            if *new_rem == 0 {
+                return Err(VcsError::InvalidPatch(rel_path.to_string()));
+            }
+            *new_rem -= 1;
+            prev_was_body_op = true;
+        } else if line.starts_with(' ') {
+            if *old_rem == 0 || *new_rem == 0 {
+                return Err(VcsError::InvalidPatch(rel_path.to_string()));
+            }
+            *old_rem -= 1;
+            *new_rem -= 1;
+            prev_was_body_op = true;
+        } else {
+            return Err(VcsError::InvalidPatch(rel_path.to_string()));
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+
+    let (Some(first), Some((0, 0))) = (first_range, active) else {
+        return Err(VcsError::InvalidPatch(rel_path.to_string()));
+    };
+    let header = if first.is_new_file() {
+        format!("new file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n")
+    } else if first.is_deleted_file() {
+        format!("deleted file mode 100644\n--- a/{rel_path}\n+++ /dev/null\n")
+    } else {
+        format!("--- a/{rel_path}\n+++ b/{rel_path}\n")
+    };
+    Ok(format!("{header}{body}"))
+}
+
+fn parse_hunk_header(line: &str) -> Option<HunkRange> {
+    let rest = line.strip_prefix("@@ ")?;
+    let end = rest.find(" @@")?;
+    let after = &rest[end + 3..];
+    if !after.is_empty() && !after.starts_with(' ') {
+        return None;
+    }
+    let mut parts = rest[..end].split(' ');
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (old_start, old_count) = parse_range_pair(old_part)?;
+    let (new_start, new_count) = parse_range_pair(new_part)?;
+    Some(HunkRange {
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+    })
+}
+
+fn parse_range_pair(spec: &str) -> Option<(u32, u32)> {
+    match spec.split_once(',') {
+        Some((start, count)) => Some((parse_u32_digits(start)?, parse_u32_digits(count)?)),
+        None => Some((parse_u32_digits(spec)?, 1)),
+    }
+}
+
+fn parse_u32_digits(raw: &str) -> Option<u32> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
 fn validate_rel_path(
     canon_wt: &Path,
     rel_path: &str,
     leaf_policy: LeafSymlinkPolicy,
 ) -> Result<(), VcsError> {
-    if rel_path.is_empty() || rel_path.starts_with('-') || rel_path.contains('\0') {
+    if rel_path.is_empty()
+        || rel_path.starts_with('-')
+        || rel_path.chars().any(char::is_control)
+    {
         return Err(VcsError::InvalidPath(rel_path.to_string()));
     }
     let rel = Path::new(rel_path);
@@ -1351,5 +1481,87 @@ mod tests {
             WorktreeManager::stage_hunk_patch(&wt, "../escape.txt", &hunks[1], true),
             Err(VcsError::InvalidPath(_))
         ));
+    }
+
+    #[test]
+    fn stage_hunk_patch_stages_unstages_and_commits_untracked_new_file() {
+        let dir = tempdir().unwrap();
+        init_seed_repo(dir.path());
+        let wt =
+            WorktreeManager::create_worktree(dir.path(), &dir.path().join(".wt"), "feat/new-hunk")
+                .unwrap();
+        std::fs::write(wt.join("brand_new.txt"), "first\nsecond\n").unwrap();
+
+        let patch = WorktreeManager::expand_file_patch(&wt, "brand_new.txt").unwrap();
+        let hunk_start = patch.find("@@ ").expect("expected hunk header");
+        let hunk = &patch[hunk_start..];
+        assert!(hunk.starts_with("@@ -0,0 +1,2 @@"), "unexpected hunk:\n{hunk}");
+
+        WorktreeManager::stage_hunk_patch(&wt, "brand_new.txt", hunk, true).unwrap();
+        let cached = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(cached.stdout).unwrap().trim(), "brand_new.txt");
+
+        WorktreeManager::stage_hunk_patch(&wt, "brand_new.txt", hunk, false).unwrap();
+        let cached_after_unstage = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["diff", "--cached", "--quiet"])
+            .status()
+            .unwrap();
+        assert_eq!(cached_after_unstage.code(), Some(0));
+
+        WorktreeManager::stage_hunk_patch(&wt, "brand_new.txt", hunk, true).unwrap();
+        let sha = WorktreeManager::commit_all(&wt, "add brand_new.txt").unwrap();
+        assert_eq!(sha.len(), 40);
+        let committed = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["show", "HEAD:brand_new.txt"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(committed.stdout).unwrap(), "first\nsecond\n");
+    }
+
+    #[test]
+    fn stage_hunk_patch_rejects_control_chars_and_injected_headers() {
+        let dir = tempdir().unwrap();
+        init_seed_repo(dir.path());
+        let wt =
+            WorktreeManager::create_worktree(dir.path(), &dir.path().join(".wt"), "feat/harden")
+                .unwrap();
+
+        let valid_hunk = "@@ -1,1 +1,1 @@\n-old\n+new\n";
+        for bad_path in ["a\nb.txt", "a\rb.txt", "a\0b.txt"] {
+            assert!(
+                matches!(
+                    WorktreeManager::stage_hunk_patch(&wt, bad_path, valid_hunk, true),
+                    Err(VcsError::InvalidPath(_))
+                ),
+                "expected InvalidPath for {bad_path:?}"
+            );
+        }
+
+        for bad_patch in [
+            "diff --git a/other b/other\n--- a/other\n+++ b/other\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+            "--- a/other\n+++ b/other\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+            "new file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1,1 @@\n+/etc/passwd\n",
+            "@@ -1,2 +1,1 @@\n-only-one\n+new\n",
+            "@@ -1,1 +1,1 @@\n-old\n+new\nrename to evil\n",
+            "@@ -0,0 +0,0 @@\n",
+            "@@ -0,0 +1,1 @@\n+first\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+        ] {
+            assert!(
+                matches!(
+                    WorktreeManager::stage_hunk_patch(&wt, "tracked.rs", bad_patch, true),
+                    Err(VcsError::InvalidPatch(_))
+                ),
+                "expected InvalidPatch for {bad_patch:?}"
+            );
+        }
     }
 }

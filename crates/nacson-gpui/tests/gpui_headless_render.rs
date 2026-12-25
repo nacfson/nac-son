@@ -11,8 +11,8 @@ use nacson_gpui::sidebar::SidebarEvent;
 use nacson_gpui::timeline::TimelineViewEvent;
 use nacson_gpui::workspace::{WorkspaceState, WorkspaceView};
 use nacson_proto::{
-    EnvironmentId, Etag, GlobalThreadRef, ProjectId, SeqCursor, ShelfBucket, ThreadId,
-    ThreadKindTag, ThreadSummary,
+    DiffFileEntry, EnvironmentId, Etag, GlobalThreadRef, ProjectId, SeqCursor, ShelfBucket,
+    ThreadId, ThreadKindTag, ThreadSummary,
 };
 
 fn sample_summary(env: &str, id: &str, title: &str, seq: u64) -> ThreadSummary {
@@ -185,5 +185,86 @@ fn sidebar_new_worktree_dispatches_create_thread_to_daemon(cx: &mut TestAppConte
 
     client.shutdown();
     rt.block_on(daemon.shutdown());
+    drop(rt);
+}
+
+#[gpui::test]
+fn hunk_stage_toggle_reverts_optimistic_state_on_missing_runtime_or_hunk(
+    cx: &mut TestAppContext,
+) {
+    let offline_client = LocalDaemonClient::disconnected(PathBuf::from("/nonexistent/nacsond.sock"));
+    let (no_rt_ws, cx) = cx.add_window_view(|_window, cx| {
+        WorkspaceView::new(offline_client, WorkspaceState::default(), None, None, cx)
+    });
+    let no_rt_inspector = cx.read(|cx| no_rt_ws.read(cx).inspector().clone());
+    let path = "src/lib.rs".to_owned();
+    let header = "@@ -1,1 +1,1 @@".to_owned();
+    let patch = format!("--- a/{path}\n+++ b/{path}\n{header}\n-old\n+new\n");
+
+    cx.update(|_window, cx| {
+        no_rt_inspector.update(cx, |insp, cx| {
+            insp.controller_mut().apply_diff_snapshot(vec![DiffFileEntry {
+                path: path.clone(),
+                added: 1,
+                removed: 1,
+                capped: false,
+                binary: false,
+                byte_len: patch.len() as u64,
+                patch: Some(patch),
+            }]);
+            insp.controller_mut().set_hunk_staged(&path, &header, true);
+            cx.emit(InspectorEvent::HunkStageToggled {
+                path: path.clone(),
+                hunk_header: header.clone(),
+                staged: true,
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let insp = no_rt_inspector.read(cx);
+        assert!(!insp.controller().is_hunk_staged(&path, &header));
+        assert!(insp.controller().notice().is_some());
+    });
+
+    cx.executor().allow_parking();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    let client_with_rt = LocalDaemonClient::disconnected(PathBuf::from("/nonexistent/nacsond.sock"));
+    let rt_handle = rt.handle().clone();
+    let (with_rt_ws, cx) = cx.add_window_view(|_window, cx| {
+        WorkspaceView::new(
+            client_with_rt,
+            WorkspaceState::default(),
+            Some(rt_handle),
+            None,
+            cx,
+        )
+    });
+    let with_rt_inspector = cx.read(|cx| with_rt_ws.read(cx).inspector().clone());
+    let missing_path = "missing.rs".to_owned();
+
+    cx.update(|_window, cx| {
+        with_rt_inspector.update(cx, |insp, cx| {
+            insp.controller_mut()
+                .set_hunk_staged(&missing_path, &header, true);
+            cx.emit(InspectorEvent::HunkStageToggled {
+                path: missing_path.clone(),
+                hunk_header: header.clone(),
+                staged: true,
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let insp = with_rt_inspector.read(cx);
+        assert!(!insp.controller().is_hunk_staged(&missing_path, &header));
+        assert!(insp.controller().notice().is_some());
+    });
     drop(rt);
 }

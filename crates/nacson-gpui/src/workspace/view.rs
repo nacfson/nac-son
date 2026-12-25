@@ -22,9 +22,10 @@ use crate::timeline::{
 };
 
 use super::actions::{
-    RequestGeneration, apply_action_outcome, delta_affects_catalog_summary,
-    dispatch_create_worktree, dispatch_expand_patch, dispatch_refresh_diff, dispatch_stage_hunk,
-    dispatch_timeline_action, render_notice_strip, spawn_on_tokio,
+    RequestGeneration, apply_action_outcome, apply_hunk_stage_failure,
+    delta_affects_catalog_summary, dispatch_create_worktree, dispatch_expand_patch,
+    dispatch_refresh_diff, dispatch_stage_hunk, dispatch_timeline_action, render_notice_strip,
+    spawn_on_tokio,
 };
 use super::chrome::{render_palette_overlay, render_top_bar};
 use super::palette::{CommandPaletteItem, PaletteAction, default_palette_items, filter_palette};
@@ -133,6 +134,13 @@ impl WorkspaceView {
                         }
                     }
                     ClientStreamEvent::ResyncRequired => {
+                        view.set_env_offline(EnvironmentId::local(), false, cx);
+                        view.inspector.update(cx, |insp, cx| {
+                            let mut hermes = insp.hermes().clone();
+                            hermes.online = true;
+                            insp.set_hermes(hermes);
+                            cx.notify();
+                        });
                         view.refresh_catalog(cx);
                         if let Some(active) = view.state.selected_thread.clone() {
                             view.load_thread(active, cx);
@@ -742,32 +750,90 @@ impl WorkspaceView {
                 hunk_header,
                 staged,
             } => {
-                let (Some(rt), Some(active)) = (
-                    self.rt_handle.as_ref(),
-                    self.state.selected_thread.clone(),
-                ) else {
+                let Some(rt) = self.rt_handle.as_ref() else {
+                    self.notice = Some(apply_hunk_stage_failure(
+                        &self.inspector,
+                        path,
+                        hunk_header,
+                        *staged,
+                        true,
+                        crate::inspector::InspectorNotice::error(
+                            "Cannot stage hunk: daemon runtime is unavailable.",
+                        ),
+                        cx,
+                    ));
+                    cx.notify();
+                    return;
+                };
+                let Some(active) = self.state.selected_thread.clone() else {
+                    self.notice = Some(apply_hunk_stage_failure(
+                        &self.inspector,
+                        path,
+                        hunk_header,
+                        *staged,
+                        true,
+                        crate::inspector::InspectorNotice::error(
+                            "Cannot stage hunk: no thread is selected.",
+                        ),
+                        cx,
+                    ));
+                    cx.notify();
                     return;
                 };
                 let Some(hunk_patch) = self
                     .inspector
                     .read_with(cx, |insp, _| insp.controller().hunk_patch(path, hunk_header))
                 else {
+                    self.notice = Some(apply_hunk_stage_failure(
+                        &self.inspector,
+                        path,
+                        hunk_header,
+                        *staged,
+                        true,
+                        crate::inspector::InspectorNotice::error(format!(
+                            "Cannot stage hunk: patch not loaded for {path} ({hunk_header})."
+                        )),
+                        cx,
+                    ));
+                    cx.notify();
                     return;
                 };
+                let expected_diff_gen = self.diff_request_gen.current();
+                let expected_path = path.clone();
+                let expected_header = hunk_header.clone();
+                let expected_staged = *staged;
+                let expected_ref = active.clone();
                 let rx = dispatch_stage_hunk(
                     rt,
                     Arc::clone(self.registry.client()),
                     active,
-                    path.clone(),
-                    hunk_header.clone(),
+                    expected_path.clone(),
+                    expected_header.clone(),
                     hunk_patch,
-                    *staged,
+                    expected_staged,
                 );
                 cx.spawn(async move |this, cx| {
-                    let Ok((loaded_ref, path, hunk_header, staged, outcome)) = rx.await else {
-                        return;
-                    };
+                    let result = rx.await;
                     let _ = this.update(cx, |view, cx| {
+                        let Ok((loaded_ref, path, hunk_header, staged, outcome)) = result else {
+                            if view.state.selected_thread.as_ref() != Some(&expected_ref) {
+                                return;
+                            }
+                            let revert = view.diff_request_gen.is_current(expected_diff_gen);
+                            view.notice = Some(apply_hunk_stage_failure(
+                                &view.inspector,
+                                &expected_path,
+                                &expected_header,
+                                expected_staged,
+                                revert,
+                                crate::inspector::InspectorNotice::error(
+                                    "Hunk staging request failed unexpectedly.",
+                                ),
+                                cx,
+                            ));
+                            cx.notify();
+                            return;
+                        };
                         if view.state.selected_thread.as_ref() != Some(&loaded_ref) {
                             return;
                         }
@@ -783,14 +849,16 @@ impl WorkspaceView {
                                 if let Some(env_id) = notice.offline_environment.clone() {
                                     view.set_env_offline(env_id, true, cx);
                                 }
-                                let ui_msg = notice.message.clone();
-                                view.inspector.update(cx, |insp, cx| {
-                                    insp.controller_mut()
-                                        .set_hunk_staged(&path, &hunk_header, !staged);
-                                    insp.controller_mut().set_notice(Some(notice));
-                                    cx.notify();
-                                });
-                                view.notice = Some(UiNotice::error(ui_msg));
+                                let revert = view.diff_request_gen.is_current(expected_diff_gen);
+                                view.notice = Some(apply_hunk_stage_failure(
+                                    &view.inspector,
+                                    &path,
+                                    &hunk_header,
+                                    staged,
+                                    revert,
+                                    notice,
+                                    cx,
+                                ));
                             }
                         }
                         cx.notify();

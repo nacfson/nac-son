@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use gpui::{
-    App, InteractiveElement, IntoElement, ParentElement, SharedString,
+    App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use nacson_proto::{
@@ -14,7 +14,7 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use crate::client::LocalDaemonClient;
-use crate::inspector::{InspectorController, InspectorNotice};
+use crate::inspector::{InspectorController, InspectorNotice, InspectorView};
 use crate::theme::OpenCodePlexTheme;
 use crate::timeline::{
     NoticeSeverity, TimelineController, TimelineDraftState, TimelineView, UiNotice,
@@ -36,6 +36,10 @@ impl RequestGeneration {
 
     pub fn advance(&mut self) -> u64 {
         self.current = self.current.wrapping_add(1);
+        self.current
+    }
+
+    pub fn current(&self) -> u64 {
         self.current
     }
 
@@ -175,6 +179,27 @@ pub(super) fn dispatch_stage_hunk(
         };
         (thread_ref, rel_path, hunk_header, staged, outcome)
     })
+}
+
+pub(super) fn apply_hunk_stage_failure(
+    inspector: &Entity<InspectorView>,
+    path: &str,
+    hunk_header: &str,
+    staged: bool,
+    revert_toggle: bool,
+    notice: InspectorNotice,
+    cx: &mut App,
+) -> UiNotice {
+    let ui_notice = UiNotice::error(notice.message.clone());
+    inspector.update(cx, |insp, cx| {
+        if revert_toggle {
+            insp.controller_mut()
+                .set_hunk_staged(path, hunk_header, !staged);
+        }
+        insp.controller_mut().set_notice(Some(notice));
+        cx.notify();
+    });
+    ui_notice
 }
 
 pub(super) fn dispatch_create_worktree(

@@ -947,18 +947,16 @@ async fn connect_retrying_transitions_connected_and_receives_deltas_once_daemon_
     assert!(!sub.is_connected());
 
     let daemon = DaemonHandle::start(cfg).await.unwrap();
+    let ev = timeout(Duration::from_secs(3), sub.recv_event())
+        .await
+        .expect("timed out waiting for ResyncRequired")
+        .expect("stream closed");
+    assert_eq!(ev, ClientStreamEvent::ResyncRequired);
+    assert!(sub.is_connected());
     daemon
         .create_test_thread("th-retry", "feat/retry")
         .await
         .unwrap();
-
-    timeout(Duration::from_secs(3), async {
-        while !sub.is_connected() {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    })
-    .await
-    .expect("client must transition to connected once daemon binds socket");
 
     let local = EnvironmentId::local();
     client

@@ -179,6 +179,10 @@ impl ClientShared {
         }
     }
 
+    fn notify_resync_required(&self) {
+        self.fan_out(ClientStreamEvent::ResyncRequired);
+    }
+
     async fn resync_after_truncation(&self, latest_seq: SeqCursor) -> bool {
         self.invalidate_caches();
         let Ok(RpcResponse::Catalog { summaries, etag }) = rpc_roundtrip(
@@ -201,7 +205,7 @@ impl ClientShared {
         }
         drop(cache);
         self.advance_seq(latest_seq.0);
-        self.fan_out(ClientStreamEvent::ResyncRequired);
+        self.notify_resync_required();
         true
     }
 }
@@ -544,10 +548,15 @@ async fn run_delta_supervisor(
             match open_delta_stream(&shared.socket_path, since).await {
                 Ok((stream, replay)) => {
                     backoff = INITIAL_RECONNECT_BACKOFF;
+                    let replay_was_empty = replay.is_empty();
                     for event in replay {
                         shared.apply_and_fan_out(event);
                     }
+                    let was_connected = shared.connected.load(Ordering::Acquire);
                     shared.connected.store(true, Ordering::Release);
+                    if !was_connected && replay_was_empty {
+                        shared.notify_resync_required();
+                    }
                     active_stream = Some(stream);
                     continue;
                 }

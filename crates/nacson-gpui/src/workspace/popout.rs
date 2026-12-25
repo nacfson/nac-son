@@ -10,15 +10,18 @@ use nacson_proto::{DriverKind, GlobalThreadRef, ThreadSummary};
 use tokio::runtime::Handle;
 
 use crate::client::{ClientStreamEvent, LocalDaemonClient, WindowSubscription};
-use crate::inspector::{HermesStatus, InspectorController, InspectorEvent, InspectorView, TerminalGridAdapter};
+use crate::inspector::{
+    HermesStatus, InspectorController, InspectorEvent, InspectorNotice, InspectorView,
+    TerminalGridAdapter,
+};
 use crate::theme::OpenCodePlexTheme;
 use crate::timeline::{TimelineController, TimelineView, TimelineViewEvent, UiNotice, UserThreadAction};
 
 use super::WORKSPACE_BAR_FONT_PX;
 use super::actions::{
-    RequestGeneration, apply_action_outcome, dispatch_expand_patch, dispatch_refresh_diff,
-    dispatch_stage_hunk, dispatch_timeline_action, render_bar_button, render_notice_strip,
-    spawn_on_tokio,
+    RequestGeneration, apply_action_outcome, apply_hunk_stage_failure, dispatch_expand_patch,
+    dispatch_refresh_diff, dispatch_stage_hunk, dispatch_timeline_action, render_bar_button,
+    render_notice_strip, spawn_on_tokio,
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -332,6 +335,12 @@ impl PopoutThreadView {
                         });
                     }
                     ClientStreamEvent::ResyncRequired => {
+                        view.inspector.update(cx, |insp, cx| {
+                            let mut hermes = insp.hermes().clone();
+                            hermes.online = true;
+                            insp.set_hermes(hermes);
+                            cx.notify();
+                        });
                         view.reload_thread(cx);
                     }
                 });
@@ -540,28 +549,70 @@ impl PopoutThreadView {
                 staged,
             } => {
                 let Some(rt) = self.rt_handle.as_ref() else {
+                    self.notice = Some(apply_hunk_stage_failure(
+                        &self.inspector,
+                        path,
+                        hunk_header,
+                        *staged,
+                        true,
+                        InspectorNotice::error("Cannot stage hunk: daemon runtime is unavailable."),
+                        cx,
+                    ));
+                    cx.notify();
                     return;
                 };
                 let Some(hunk_patch) = self
                     .inspector
                     .read_with(cx, |insp, _| insp.controller().hunk_patch(path, hunk_header))
                 else {
+                    self.notice = Some(apply_hunk_stage_failure(
+                        &self.inspector,
+                        path,
+                        hunk_header,
+                        *staged,
+                        true,
+                        InspectorNotice::error(format!(
+                            "Cannot stage hunk: patch not loaded for {path} ({hunk_header})."
+                        )),
+                        cx,
+                    ));
+                    cx.notify();
                     return;
                 };
+                let expected_diff_gen = self.diff_request_gen.current();
+                let expected_ref = self.thread_ref.clone();
+                let expected_path = path.clone();
+                let expected_header = hunk_header.clone();
+                let expected_staged = *staged;
                 let rx = dispatch_stage_hunk(
                     rt,
                     Arc::clone(&self.client),
-                    self.thread_ref.clone(),
-                    path.clone(),
-                    hunk_header.clone(),
+                    expected_ref.clone(),
+                    expected_path.clone(),
+                    expected_header.clone(),
                     hunk_patch,
-                    *staged,
+                    expected_staged,
                 );
                 cx.spawn(async move |this, cx| {
-                    let Ok((thread_ref, path, hunk_header, staged, outcome)) = rx.await else {
-                        return;
-                    };
+                    let result = rx.await;
                     let _ = this.update(cx, |view, cx| {
+                        let Ok((thread_ref, path, hunk_header, staged, outcome)) = result else {
+                            if view.thread_ref != expected_ref {
+                                return;
+                            }
+                            let revert = view.diff_request_gen.is_current(expected_diff_gen);
+                            view.notice = Some(apply_hunk_stage_failure(
+                                &view.inspector,
+                                &expected_path,
+                                &expected_header,
+                                expected_staged,
+                                revert,
+                                InspectorNotice::error("Hunk staging request failed unexpectedly."),
+                                cx,
+                            ));
+                            cx.notify();
+                            return;
+                        };
                         if view.thread_ref != thread_ref {
                             return;
                         }
@@ -573,14 +624,16 @@ impl PopoutThreadView {
                                 });
                             }
                             Err(notice) => {
-                                let ui_msg = notice.message.clone();
-                                view.inspector.update(cx, |insp, cx| {
-                                    insp.controller_mut()
-                                        .set_hunk_staged(&path, &hunk_header, !staged);
-                                    insp.controller_mut().set_notice(Some(notice));
-                                    cx.notify();
-                                });
-                                view.notice = Some(UiNotice::error(ui_msg));
+                                let revert = view.diff_request_gen.is_current(expected_diff_gen);
+                                view.notice = Some(apply_hunk_stage_failure(
+                                    &view.inspector,
+                                    &path,
+                                    &hunk_header,
+                                    staged,
+                                    revert,
+                                    notice,
+                                    cx,
+                                ));
                             }
                         }
                         cx.notify();
