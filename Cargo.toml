@@ -5,6 +5,7 @@ members = [
     "crates/nacson-oracle",
     "crates/nacson-core",
     "crates/nacson-vcs-pty",
+    "crates/nacson-ssh",
 ]
 
 [workspace.package]
@@ -28,5 +29,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["sync", "process", "io-util", "rt", "macros", "time"] }
+tokio = { version = "1", features = ["sync", "process", "io-util", "net", "rt", "macros", "time"] }
 zstd = "0.13"
