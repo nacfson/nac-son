@@ -303,6 +303,16 @@ impl LocalDaemonClient {
             .expect("mock daemon socket must accept local connection")
     }
 
+    pub fn disconnected(socket_path: PathBuf) -> Arc<Self> {
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        Arc::new(Self {
+            shared: Arc::new(ClientShared::new(socket_path)),
+            shutdown_tx,
+            supervisor: Mutex::new(None),
+            _mock_server: None,
+        })
+    }
+
     pub async fn fetch_catalog(&self) -> Result<Arc<Vec<ThreadSummary>>, ClientError> {
         for attempt in 0..2 {
             let if_none_match = if attempt == 0 {

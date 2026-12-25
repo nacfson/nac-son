@@ -4,9 +4,19 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+wayland = ["gpui_platform/wayland"]
+x11 = ["gpui_platform/x11"]
+
+[[bin]]
+name = "nacson"
+path = "src/main.rs"
+
 [dependencies]
 alacritty_terminal.workspace = true
 gpui.workspace = true
+gpui_platform.workspace = true
 nacson-proto = { path = "../nacson-proto" }
 postcard.workspace = true
 serde.workspace = true

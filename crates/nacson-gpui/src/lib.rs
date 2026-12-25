@@ -3,6 +3,7 @@ pub mod inspector;
 pub mod sidebar;
 pub mod theme;
 pub mod timeline;
+pub mod workspace;
 
 pub use client::{
     ClientError, ClientStreamEvent, LocalDaemonClient, MAX_CLIENT_FRAME_BYTES, WindowSubscription,
@@ -38,4 +39,12 @@ pub use timeline::{
     TimelineViewEvent, UiNotice, UserThreadAction, apply_mention_selection, copy_thread_reference,
     extract_active_at_query, format_token_progress, parse_composer_input, resolve_at_query,
     resolve_at_query_with_prs, split_prose_and_callouts,
+};
+pub use workspace::{
+    CliAction, CliConfig, CommandPaletteItem, DEFAULT_SOCKET_REL_PATH, PALETTE_META_FONT_PX,
+    PALETTE_TITLE_FONT_PX, PaletteAction, PopoutThreadView, PopoutWindowId, PopoutWindowRegistry,
+    WORKSPACE_BAR_FONT_PX, WorkspaceKeyAction, WorkspaceLayout, WorkspaceState, WorkspaceView,
+    classify_workspace_key, default_palette_items, default_socket_path,
+    default_socket_path_from_env, filter_palette, format_cli_help, format_cli_version,
+    parse_cli_args,
 };
