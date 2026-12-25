@@ -17,6 +17,7 @@ pub const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const SSH_TUNNEL_READY_PROBE_TIMEOUT: Duration = Duration::from_millis(5_000);
 pub const SSH_TUNNEL_FORWARD_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 pub const TUNNEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(2_000);
+pub const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 pub const TUNNEL_STDERR_TAIL_CHARS: usize = 16_384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,15 +52,58 @@ pub struct OpenSshTunnelSpawner;
 struct OpenSshChildProcess {
     child: Mutex<Option<Child>>,
     stderr_tail: Arc<StdMutex<String>>,
+    stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl OpenSshChildProcess {
+    fn spawn_command(mut cmd: Command) -> Result<Box<dyn TunnelProcess>, SshError> {
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| SshError::TunnelSpawnFailed(err.to_string()))?;
+
+        let stderr_tail = Arc::new(StdMutex::new(String::new()));
+        let stderr_task = child.stderr.take().map(|mut stderr| {
+            let sink = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = stderr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    if let Ok(mut guard) = sink.lock() {
+                        guard.push_str(&chunk);
+                        if guard.chars().count() > TUNNEL_STDERR_TAIL_CHARS {
+                            *guard = preserve_stderr_tail(&guard, TUNNEL_STDERR_TAIL_CHARS);
+                        }
+                    }
+                }
+            })
+        });
+
+        Ok(Box::new(Self {
+            child: Mutex::new(Some(child)),
+            stderr_tail,
+            stderr_task: Mutex::new(stderr_task),
+        }))
+    }
 }
 
 #[async_trait]
 impl TunnelProcess for OpenSshChildProcess {
     async fn kill_and_reap(&self) {
-        let mut guard = self.child.lock().await;
-        if let Some(mut child) = guard.take() {
+        let child_opt = self.child.lock().await.take();
+        if let Some(mut child) = child_opt {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(TUNNEL_SHUTDOWN_TIMEOUT, child.wait()).await;
+        }
+        let task_opt = self.stderr_task.lock().await.take();
+        if let Some(handle) = task_opt {
+            let _ = tokio::time::timeout(STDERR_DRAIN_TIMEOUT, handle).await;
         }
     }
 
@@ -90,39 +134,9 @@ impl TunnelSpawner for OpenSshTunnelSpawner {
         host: &str,
     ) -> Result<Box<dyn TunnelProcess>, SshError> {
         let args = SshTunnelSupervisor::build_forward_args_checked(local_port, remote_port, host)?;
-        let mut child = Command::new("ssh")
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|err| SshError::TunnelSpawnFailed(err.to_string()))?;
-
-        let stderr_tail = Arc::new(StdMutex::new(String::new()));
-        if let Some(mut stderr) = child.stderr.take() {
-            let sink = Arc::clone(&stderr_tail);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
-                while let Ok(n) = stderr.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let chunk = String::from_utf8_lossy(&buf[..n]);
-                    if let Ok(mut guard) = sink.lock() {
-                        guard.push_str(&chunk);
-                        if guard.chars().count() > TUNNEL_STDERR_TAIL_CHARS {
-                            *guard = preserve_stderr_tail(&guard, TUNNEL_STDERR_TAIL_CHARS);
-                        }
-                    }
-                }
-            });
-        }
-
-        Ok(Box::new(OpenSshChildProcess {
-            child: Mutex::new(Some(child)),
-            stderr_tail,
-        }))
+        let mut cmd = Command::new("ssh");
+        cmd.args(&args);
+        OpenSshChildProcess::spawn_command(cmd)
     }
 }
 
@@ -273,8 +287,8 @@ impl SshTunnelSupervisor {
         let deadline = Instant::now() + self.ready_timeout;
         loop {
             if !proc.is_alive() {
-                let tail = proc.stderr_tail();
                 proc.kill_and_reap().await;
+                let tail = proc.stderr_tail();
                 let reason = if tail.is_empty() {
                     "tunnel process exited before readiness probe succeeded".into()
                 } else {
@@ -534,5 +548,53 @@ mod tests {
     #[tokio::test]
     async fn post_sleep_unverified_tunnel_kills_dead_forward_and_respawns() {
         verify_unverified_tunnel_probe_respawns_dead_listener().await;
+    }
+
+    #[tokio::test]
+    async fn early_exit_child_surfaces_stderr_deterministically() {
+        struct FastFailSpawner;
+
+        #[async_trait]
+        impl TunnelSpawner for FastFailSpawner {
+            async fn spawn(
+                &self,
+                _local_port: u16,
+                _remote_port: u16,
+                _host: &str,
+            ) -> Result<Box<dyn TunnelProcess>, SshError> {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", "echo 'boom from ssh' >&2; exit 255"]);
+                let proc = OpenSshChildProcess::spawn_command(cmd)?;
+                while proc.is_alive() {
+                    std::thread::yield_now();
+                }
+                Ok(proc)
+            }
+        }
+
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_port = probe_listener.local_addr().unwrap().port();
+        drop(probe_listener);
+
+        let supervisor = SshTunnelSupervisor::new(
+            local_port,
+            3773,
+            "zotDebian".into(),
+            Arc::new(FastFailSpawner),
+        )
+        .unwrap();
+
+        for iter in 0..30 {
+            let err = supervisor.start().await.unwrap_err();
+            match err {
+                SshError::ProbeFailed { reason, .. } => {
+                    assert!(
+                        reason.contains("boom from ssh"),
+                        "iter {iter}: missing stderr text in reason: {reason:?}"
+                    );
+                }
+                other => panic!("iter {iter}: expected ProbeFailed, got {other:?}"),
+            }
+        }
     }
 }

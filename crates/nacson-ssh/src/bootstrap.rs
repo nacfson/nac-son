@@ -16,7 +16,6 @@ pub const SSH_READY_PROBE_TIMEOUT: Duration = Duration::from_millis(1_000);
 pub const REMOTE_REUSE_READY_TIMEOUT: Duration = Duration::from_millis(2_000);
 pub const REMOTE_PID_EXIT_WAIT: Duration = Duration::from_millis(2_000);
 
-const MAX_LOCK_RETRIES: usize = 8;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,53 +125,58 @@ where
     }
 
     let payload = serde_json::to_vec(candidate)?;
-    for _ in 0..MAX_LOCK_RETRIES {
-        if is_dangling_symlink(lock_path) {
-            let _ = fs::remove_file(lock_path);
-            continue;
-        }
+    let _guard = acquire_guard_lock(&guard_lock_path(lock_path))?;
 
-        match open_exclusive_mode(lock_path, 0o600) {
-            Ok(mut file) => {
-                if let Err(err) = file.write_all(&payload).and_then(|()| file.sync_all()) {
-                    let _ = fs::remove_file(lock_path);
-                    return Err(err.into());
-                }
-                set_file_mode(lock_path, 0o600)?;
-                return Ok(LockAcquireOutcome::Acquired);
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if is_dangling_symlink(lock_path) {
+                fs::remove_file(lock_path)?;
+            } else {
+                return Err(SshError::InvalidConfig(format!(
+                    "launch lock path {} is a symlink",
+                    lock_path.display()
+                )));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if is_dangling_symlink(lock_path) {
-                    let _ = fs::remove_file(lock_path);
-                    continue;
-                }
-                let raw = match fs::read(lock_path) {
-                    Ok(bytes) => bytes,
-                    Err(read_err) if read_err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(read_err) => return Err(read_err.into()),
-                };
-                match serde_json::from_slice::<LaunchLockRecord>(&raw) {
-                    Ok(existing) => {
-                        if let Some((boot_id, start_ticks)) = live_probe(existing.pid)
-                            && existing.matches_live_process(existing.pid, &boot_id, start_ticks)
-                        {
-                            return Ok(LockAcquireOutcome::ReuseExisting(existing));
-                        }
-                        let _ = fs::remove_file(lock_path);
-                    }
-                    Err(_) => {
-                        let _ = fs::remove_file(lock_path);
-                    }
-                }
-            }
-            Err(err) => return Err(err.into()),
         }
+        Ok(_) => {
+            let raw = fs::read(lock_path)?;
+            if let Ok(existing) = serde_json::from_slice::<LaunchLockRecord>(&raw)
+                && let Some((boot_id, start_ticks)) = live_probe(existing.pid)
+                && existing.matches_live_process(existing.pid, &boot_id, start_ticks)
+            {
+                return Ok(LockAcquireOutcome::ReuseExisting(existing));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
     }
 
-    Err(SshError::Io(format!(
-        "failed to acquire launch lock {} after {MAX_LOCK_RETRIES} retries",
-        lock_path.display()
-    )))
+    write_file_atomic_mode(lock_path, &payload, 0o600)?;
+    Ok(LockAcquireOutcome::Acquired)
+}
+
+fn guard_lock_path(lock_path: &Path) -> PathBuf {
+    let mut os = lock_path.as_os_str().to_os_string();
+    os.push(".guard");
+    PathBuf::from(os)
+}
+
+fn acquire_guard_lock(guard_path: &Path) -> Result<fs::File, SshError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(guard_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.lock()?;
+    Ok(file)
 }
 
 pub fn read_server_runtime(path: &Path) -> Result<Option<ServerRuntimeRecord>, SshError> {
@@ -273,12 +277,23 @@ pub fn stage_current_exe_atomic(
 }
 
 pub fn build_remote_stage_command(plan: &RemoteStagingPlan) -> String {
-    let dir = posix_shell_quote(&plan.cache_dir);
-    let tmp = posix_shell_quote(&plan.temp_path);
-    let target = posix_shell_quote(&plan.target_path);
+    let dir = posix_shell_quote_path(&plan.cache_dir);
+    let tmp = posix_shell_quote_path(&plan.temp_path);
+    let target = posix_shell_quote_path(&plan.target_path);
     format!(
         "mkdir -p -m 700 {dir} && umask 077 && rm -f {tmp} && (cat > {tmp} && chmod 0755 {tmp} && mv -f {tmp} {target}) || {{ rm -f {tmp}; exit 1; }}"
     )
+}
+
+fn posix_shell_quote_path(value: &str) -> String {
+    if value == "~" {
+        return "~".to_owned();
+    }
+    if let Some(rest) = value.strip_prefix("~/") {
+        format!("~/{}", posix_shell_quote(rest))
+    } else {
+        posix_shell_quote(value)
+    }
 }
 
 pub(crate) fn ensure_dir_0700(dir: &Path) -> Result<(), SshError> {
@@ -571,5 +586,99 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn acquire_launch_lock_concurrent_contenders_select_single_winner() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let contenders = 8usize;
+        for round in 0..20u32 {
+            let tmp = tempfile::tempdir().unwrap();
+            let lock_path = tmp.path().join("state/.launch.lock");
+            if round % 2 == 1 {
+                let stale = LaunchLockRecord {
+                    pid: 9999,
+                    boot_id: "boot-old".into(),
+                    proc_start_ticks: 1,
+                    port: 3770,
+                };
+                write_file_atomic_mode(&lock_path, &serde_json::to_vec(&stale).unwrap(), 0o600)
+                    .unwrap();
+            }
+
+            let barrier = Arc::new(Barrier::new(contenders));
+            let handles: Vec<_> = (0..contenders)
+                .map(|idx| {
+                    let barrier = Arc::clone(&barrier);
+                    let lock_path = lock_path.clone();
+                    let candidate = LaunchLockRecord {
+                        pid: 1000 + idx as u32,
+                        boot_id: "boot-live".into(),
+                        proc_start_ticks: 500 + idx as u64,
+                        port: 3800 + idx as u16,
+                    };
+                    thread::spawn(move || {
+                        barrier.wait();
+                        acquire_launch_lock_with_probe(&lock_path, &candidate, |pid| {
+                            (1000..1000 + contenders as u32)
+                                .contains(&pid)
+                                .then(|| ("boot-live".to_owned(), 500 + (pid - 1000) as u64))
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+
+            let mut acquired = 0usize;
+            let mut reused = 0usize;
+            for handle in handles {
+                match handle.join().unwrap() {
+                    LockAcquireOutcome::Acquired => acquired += 1,
+                    LockAcquireOutcome::ReuseExisting(rec) => {
+                        assert_eq!(rec.boot_id, "boot-live");
+                        reused += 1;
+                    }
+                }
+            }
+            assert_eq!(acquired, 1, "round {round}: expected exactly 1 Acquired");
+            assert_eq!(
+                reused,
+                contenders - 1,
+                "round {round}: expected {} ReuseExisting",
+                contenders - 1
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_launch_lock_rejects_live_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("victim.json");
+        std::fs::write(&target, b"preserve-me").unwrap();
+        let lock_path = tmp.path().join(".launch.lock");
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+
+        let rec = LaunchLockRecord {
+            pid: 1234,
+            boot_id: "boot-a".into(),
+            proc_start_ticks: 10,
+            port: 3773,
+        };
+        assert!(acquire_launch_lock_with_probe(&lock_path, &rec, |_| None).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"preserve-me");
+    }
+
+    #[test]
+    fn remote_staging_plan_expands_tilde_prefix_without_breaking_quoting() {
+        let plan = build_remote_staging_plan("~/.cache/o'neil", b"bin", "run_2").unwrap();
+        let cmd = build_remote_stage_command(&plan);
+        let expected = r#"~/'.cache/o'\''neil'"#;
+        assert!(
+            cmd.contains(expected),
+            "expected {expected} in command: {cmd}"
+        );
     }
 }

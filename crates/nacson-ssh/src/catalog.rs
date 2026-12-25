@@ -24,6 +24,7 @@ pub const LIST_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_PAIRING_TOKEN_TTL: Duration = Duration::from_secs(300);
 pub const MAX_PENDING_PAIRING_TOKENS: usize = 64;
 pub const MAX_CACHED_HISTORY_PAGES: usize = 256;
+const MAX_LOOPBACK_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_LOOPBACK_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +34,7 @@ pub struct EnvironmentEntry {
     pub ssh_alias: Option<String>,
     pub loopback_port: Option<u16>,
     pub node_id: Option<NodeId>,
+    #[serde(skip)]
     pub online: bool,
 }
 
@@ -108,6 +110,15 @@ impl LoopbackHttpTransport {
     }
 }
 
+fn map_transport_err(env_id: &EnvironmentId, err: SshError) -> RpcError {
+    match err {
+        SshError::InvalidConfig(msg) => RpcError::InvalidRequest(msg),
+        _ => RpcError::EnvironmentOffline {
+            environment_id: env_id.clone(),
+        },
+    }
+}
+
 #[async_trait]
 impl RemoteTransport for LoopbackHttpTransport {
     async fn send(
@@ -120,9 +131,7 @@ impl RemoteTransport for LoopbackHttpTransport {
                 let resp = self
                     .fetch_catalog(None)
                     .await
-                    .map_err(|_| RpcError::EnvironmentOffline {
-                        environment_id: env_id.clone(),
-                    })?;
+                    .map_err(|err| map_transport_err(env_id, err))?;
                 if resp.status != 200 {
                     return Err(RpcError::Transport(format!(
                         "catalog fetch returned HTTP {}",
@@ -148,9 +157,7 @@ impl RemoteTransport for LoopbackHttpTransport {
                 let resp = self
                     .fetch_history(thread_ref.thread_id.as_str(), before_seq, None)
                     .await
-                    .map_err(|_| RpcError::EnvironmentOffline {
-                        environment_id: env_id.clone(),
-                    })?;
+                    .map_err(|err| map_transport_err(env_id, err))?;
                 if resp.status != 200 {
                     return Err(RpcError::Transport(format!(
                         "history fetch returned HTTP {}",
@@ -377,14 +384,18 @@ impl EnvironmentCatalog {
     }
 
     pub fn upsert_environment(&self, entry: EnvironmentEntry) -> Result<(), SshError> {
-        let snapshot = {
-            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            inner.entries.insert(entry.environment_id.clone(), entry);
-            inner.entries.values().cloned().collect::<Vec<_>>()
-        };
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(path) = &self.config_path {
+            let mut snapshot: Vec<EnvironmentEntry> = inner
+                .entries
+                .iter()
+                .filter(|(k, _)| *k != &entry.environment_id)
+                .map(|(_, v)| v.clone())
+                .collect();
+            snapshot.push(entry.clone());
             save_environments(path, &snapshot)?;
         }
+        inner.entries.insert(entry.environment_id.clone(), entry);
         Ok(())
     }
 
@@ -392,10 +403,8 @@ impl EnvironmentCatalog {
         let Some(path) = &self.config_path else {
             return Ok(());
         };
-        let snapshot = {
-            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            inner.entries.values().cloned().collect::<Vec<_>>()
-        };
+        let inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let snapshot = inner.entries.values().cloned().collect::<Vec<_>>();
         save_environments(path, &snapshot)
     }
 
@@ -541,23 +550,342 @@ impl EnvironmentCatalog {
             )));
         };
 
-        let requested_before_seq = match &cmd {
-            RpcCommand::GetHistoryPage { before_seq, .. } => Some(*before_seq),
+        let is_get_catalog = matches!(&cmd, RpcCommand::GetCatalog);
+        let requested_history = match &cmd {
+            RpcCommand::GetHistoryPage {
+                thread_ref,
+                before_seq,
+            } => Some((thread_ref.clone(), *before_seq)),
             _ => None,
         };
         let resp = transport.send(env_id, cmd).await?;
         match &resp {
             RpcResponse::Catalog { summaries, .. } => {
-                self.seed_cached_summaries(env_id.clone(), summaries.clone());
+                if let Some(bad) = summaries
+                    .iter()
+                    .find(|s| s.thread_ref.environment_id != *env_id)
+                {
+                    return Err(RpcError::Transport(format!(
+                        "catalog response for environment {env_id} contained summary for {}",
+                        bad.thread_ref.environment_id
+                    )));
+                }
+                if is_get_catalog {
+                    self.seed_cached_summaries(env_id.clone(), summaries.clone());
+                }
             }
             RpcResponse::HistoryPage(page) => {
-                if let Some(before_seq) = requested_before_seq {
+                if let Some((requested_ref, before_seq)) = requested_history {
+                    if page.thread_ref != requested_ref
+                        || page.thread_ref.environment_id != *env_id
+                    {
+                        return Err(RpcError::Transport(format!(
+                            "history page mismatch for environment {env_id}: expected {requested_ref:?}, got {:?}",
+                            page.thread_ref
+                        )));
+                    }
                     self.cache_history_page(page.clone(), before_seq);
                 }
             }
             _ => {}
         }
         Ok(resp)
+    }
+}
+
+struct ParsedHttpHeaders {
+    status: u16,
+    etag: Option<Etag>,
+    content_length: Option<usize>,
+    is_chunked: bool,
+}
+
+struct BufferedHttpStream {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl BufferedHttpStream {
+    fn new(stream: TcpStream, leftover: Vec<u8>) -> Self {
+        Self {
+            stream,
+            buf: leftover,
+            pos: 0,
+        }
+    }
+
+    fn buffered(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    fn compact(&mut self) {
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    async fn read_more(&mut self) -> Result<usize, std::io::Error> {
+        self.compact();
+        let mut chunk = [0u8; 4096];
+        let n = self.stream.read(&mut chunk).await?;
+        if n > 0 {
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+        Ok(n)
+    }
+
+    async fn read_line_crlf(&mut self, port: u16, max_len: usize) -> Result<String, SshError> {
+        loop {
+            if let Some(rel) = self.buffered().iter().position(|&b| b == b'\n') {
+                if rel == 0 || self.buffered()[rel - 1] != b'\r' {
+                    return Err(SshError::ProbeFailed {
+                        port,
+                        reason: "malformed CRLF in HTTP chunked body".into(),
+                    });
+                }
+                let line_len = rel - 1;
+                if line_len > max_len {
+                    return Err(SshError::ProbeFailed {
+                        port,
+                        reason: "HTTP chunked line exceeded size cap".into(),
+                    });
+                }
+                let line = std::str::from_utf8(&self.buffered()[..line_len])
+                    .map_err(|_| SshError::ProbeFailed {
+                        port,
+                        reason: "non-utf8 HTTP chunked line".into(),
+                    })?
+                    .to_owned();
+                self.pos += rel + 1;
+                return Ok(line);
+            }
+            if self.buffered().len() > max_len + 2 {
+                return Err(SshError::ProbeFailed {
+                    port,
+                    reason: "HTTP chunked line exceeded size cap".into(),
+                });
+            }
+            if self.read_more().await? == 0 {
+                return Err(SshError::ProbeFailed {
+                    port,
+                    reason: "unexpected EOF in HTTP chunked body".into(),
+                });
+            }
+        }
+    }
+
+    async fn read_exact_into(
+        &mut self,
+        port: u16,
+        target: &mut Vec<u8>,
+        expected: usize,
+    ) -> Result<(), SshError> {
+        let mut remaining = expected;
+        while remaining > 0 {
+            if self.buffered().is_empty() && self.read_more().await? == 0 {
+                return Err(SshError::ProbeFailed {
+                    port,
+                    reason: format!(
+                        "truncated HTTP body: expected {expected} more bytes, got {}",
+                        expected - remaining
+                    ),
+                });
+            }
+            let take = remaining.min(self.buffered().len());
+            target.extend_from_slice(&self.buffered()[..take]);
+            self.pos += take;
+            remaining -= take;
+        }
+        Ok(())
+    }
+
+    async fn read_exact_bytes(&mut self, port: u16, len: usize) -> Result<Vec<u8>, SshError> {
+        let mut out = Vec::with_capacity(len.min(64 * 1024));
+        self.read_exact_into(port, &mut out, len).await?;
+        Ok(out)
+    }
+
+    async fn read_to_eof_bounded(&mut self, port: u16) -> Result<Vec<u8>, SshError> {
+        if self.buffered().len() > MAX_LOOPBACK_HTTP_BODY_BYTES {
+            return Err(SshError::ProbeFailed {
+                port,
+                reason: "loopback HTTP response exceeded size cap".into(),
+            });
+        }
+        let mut body = self.buffered().to_vec();
+        self.pos = self.buf.len();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = self.stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok(body);
+            }
+            if body.len().saturating_add(n) > MAX_LOOPBACK_HTTP_BODY_BYTES {
+                return Err(SshError::ProbeFailed {
+                    port,
+                    reason: "loopback HTTP response exceeded size cap".into(),
+                });
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn validate_http_header(name: &str, value: &str) -> Result<(), SshError> {
+    if !is_http_token(name) {
+        return Err(SshError::InvalidConfig(format!(
+            "invalid HTTP header name: {name:?}"
+        )));
+    }
+    if value
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(SshError::InvalidConfig(format!(
+            "invalid control character in HTTP header {name}"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_response_headers(port: u16, head_bytes: &[u8]) -> Result<ParsedHttpHeaders, SshError> {
+    let head = std::str::from_utf8(head_bytes).map_err(|_| SshError::ProbeFailed {
+        port,
+        reason: "non-utf8 HTTP response headers".into(),
+    })?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut status_parts = status_line.split_ascii_whitespace();
+    let version = status_parts.next().unwrap_or("");
+    let status = status_parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&code| (version == "HTTP/1.1" || version == "HTTP/1.0") && (100..=599).contains(&code))
+        .ok_or_else(|| SshError::ProbeFailed {
+            port,
+            reason: format!("invalid HTTP status line: {status_line:?}"),
+        })?;
+
+    let mut etag = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = name.trim();
+        let val = value.trim();
+        if key.eq_ignore_ascii_case("etag") {
+            etag = Some(Etag::from_hash_hex(val));
+        } else if key.eq_ignore_ascii_case("content-length") {
+            let parsed = if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(SshError::ProbeFailed {
+                    port,
+                    reason: format!("invalid Content-Length header: {val:?}"),
+                });
+            } else {
+                val.parse::<usize>().map_err(|_| SshError::ProbeFailed {
+                    port,
+                    reason: format!("Content-Length overflow: {val:?}"),
+                })?
+            };
+            if parsed > MAX_LOOPBACK_HTTP_BODY_BYTES {
+                return Err(SshError::ProbeFailed {
+                    port,
+                    reason: "loopback HTTP response exceeded size cap".into(),
+                });
+            }
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(SshError::ProbeFailed {
+                    port,
+                    reason: format!("conflicting Content-Length headers: {prev} vs {parsed}"),
+                });
+            }
+            content_length = Some(parsed);
+        } else if key.eq_ignore_ascii_case("transfer-encoding")
+            && val
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+        {
+            is_chunked = true;
+        }
+    }
+
+    Ok(ParsedHttpHeaders {
+        status,
+        etag,
+        content_length,
+        is_chunked,
+    })
+}
+
+async fn read_chunked_body(reader: &mut BufferedHttpStream, port: u16) -> Result<Vec<u8>, SshError> {
+    let mut body = Vec::new();
+    loop {
+        let size_line = reader
+            .read_line_crlf(port, MAX_LOOPBACK_HTTP_HEADER_BYTES)
+            .await?;
+        let size_hex = size_line
+            .split_once(';')
+            .map(|(s, _)| s)
+            .unwrap_or(&size_line)
+            .trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SshError::ProbeFailed {
+                port,
+                reason: format!("invalid HTTP chunk size: {size_line:?}"),
+            });
+        }
+        let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| SshError::ProbeFailed {
+            port,
+            reason: format!("HTTP chunk size overflow: {size_hex:?}"),
+        })?;
+        if chunk_size == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let trailer = reader
+                    .read_line_crlf(port, MAX_LOOPBACK_HTTP_HEADER_BYTES)
+                    .await?;
+                if trailer.is_empty() {
+                    return Ok(body);
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
+                if trailer_bytes > MAX_LOOPBACK_HTTP_HEADER_BYTES {
+                    return Err(SshError::ProbeFailed {
+                        port,
+                        reason: "HTTP chunk trailers exceeded size cap".into(),
+                    });
+                }
+            }
+        }
+        let next_len = body.len().checked_add(chunk_size).ok_or_else(|| SshError::ProbeFailed {
+            port,
+            reason: "loopback HTTP response exceeded size cap".into(),
+        })?;
+        if next_len > MAX_LOOPBACK_HTTP_BODY_BYTES {
+            return Err(SshError::ProbeFailed {
+                port,
+                reason: "loopback HTTP response exceeded size cap".into(),
+            });
+        }
+        reader.read_exact_into(port, &mut body, chunk_size).await?;
+        let crlf = reader.read_exact_bytes(port, 2).await?;
+        if crlf != b"\r\n" {
+            return Err(SshError::ProbeFailed {
+                port,
+                reason: "missing CRLF after HTTP chunk payload".into(),
+            });
+        }
     }
 }
 
@@ -569,11 +897,20 @@ async fn loopback_http_request(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<LoopbackHttpResponse, SshError> {
-    if !path.starts_with('/') || path.contains(['\r', '\n', ' ']) {
+    if !is_http_token(method) {
+        return Err(SshError::InvalidConfig(format!(
+            "invalid loopback HTTP method: {method:?}"
+        )));
+    }
+    if !path.starts_with('/') || path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(SshError::InvalidConfig(format!(
             "invalid loopback HTTP path: {path}"
         )));
     }
+    for (name, value) in headers {
+        validate_http_header(name, value)?;
+    }
+
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     tokio::time::timeout(timeout, async {
         let mut stream = TcpStream::connect(addr).await.map_err(|err| SshError::ProbeFailed {
@@ -596,58 +933,58 @@ async fn loopback_http_request(
             stream.write_all(payload).await?;
         }
 
-        let mut raw = Vec::new();
+        let mut head_buf = Vec::with_capacity(1024);
         let mut chunk = [0u8; 4096];
-        loop {
+        let split = loop {
+            let prev_len = head_buf.len();
             let n = stream.read(&mut chunk).await?;
             if n == 0 {
-                break;
-            }
-            if raw.len() + n > MAX_LOOPBACK_HTTP_BODY_BYTES {
                 return Err(SshError::ProbeFailed {
                     port,
-                    reason: "loopback HTTP response exceeded size cap".into(),
+                    reason: "unexpected EOF before end of HTTP response headers".into(),
                 });
             }
-            raw.extend_from_slice(&chunk[..n]);
+            head_buf.extend_from_slice(&chunk[..n]);
+            let search_start = prev_len.saturating_sub(3);
+            if let Some(rel) = head_buf[search_start..].windows(4).position(|w| w == b"\r\n\r\n") {
+                let end = search_start + rel;
+                if end > MAX_LOOPBACK_HTTP_HEADER_BYTES {
+                    return Err(SshError::ProbeFailed {
+                        port,
+                        reason: "HTTP response headers exceeded size cap".into(),
+                    });
+                }
+                break end;
+            }
+            if head_buf.len() > MAX_LOOPBACK_HTTP_HEADER_BYTES + 4 {
+                return Err(SshError::ProbeFailed {
+                    port,
+                    reason: "HTTP response headers exceeded size cap".into(),
+                });
+            }
+        };
+
+        let parsed = parse_response_headers(port, &head_buf[..split])?;
+        if parsed.status == 304 || parsed.status == 204 {
+            return Ok(LoopbackHttpResponse {
+                status: parsed.status,
+                etag: parsed.etag,
+                body: Vec::new(),
+            });
         }
 
-        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return Err(SshError::ProbeFailed {
-                port,
-                reason: "malformed HTTP response headers".into(),
-            });
-        };
-        let head = std::str::from_utf8(&raw[..split]).map_err(|_| SshError::ProbeFailed {
-            port,
-            reason: "non-utf8 HTTP response headers".into(),
-        })?;
-        let mut lines = head.split("\r\n");
-        let status_line = lines.next().unwrap_or("");
-        let status = status_line
-            .split_ascii_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| SshError::ProbeFailed {
-                port,
-                reason: format!("invalid HTTP status line: {status_line:?}"),
-            })?;
-        let mut etag = None;
-        for line in lines {
-            if let Some((name, value)) = line.split_once(':')
-                && name.trim().eq_ignore_ascii_case("etag")
-            {
-                etag = Some(Etag::from_hash_hex(value.trim()));
-            }
-        }
-        let body_bytes = if status == 304 {
-            Vec::new()
+        let leftover = head_buf[split + 4..].to_vec();
+        let mut reader = BufferedHttpStream::new(stream, leftover);
+        let body_bytes = if parsed.is_chunked {
+            read_chunked_body(&mut reader, port).await?
+        } else if let Some(content_length) = parsed.content_length {
+            reader.read_exact_bytes(port, content_length).await?
         } else {
-            raw[split + 4..].to_vec()
+            reader.read_to_eof_bounded(port).await?
         };
         Ok(LoopbackHttpResponse {
-            status,
-            etag,
+            status: parsed.status,
+            etag: parsed.etag,
             body: body_bytes,
         })
     })
@@ -908,5 +1245,330 @@ mod tests {
         assert!(matches!(resp, RpcResponse::Catalog { summaries, .. } if summaries.len() == 1));
         assert_eq!(cat.cached_summaries(&env).len(), 1);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_http_rejects_crlf_and_control_chars_in_headers() {
+        let client = LoopbackHttpTransport::new(1);
+        for bad in [
+            "\"ok\"\r\nX-Injected: 1",
+            "\"ok\"\nX-Injected: 1",
+            "\"ok\"\rX-Injected: 1",
+            "\"ok\"\0tail",
+            "\"ok\"\x7ftail",
+        ] {
+            let cat_err = client.fetch_catalog(Some(bad)).await.unwrap_err();
+            assert!(
+                matches!(cat_err, SshError::InvalidConfig(_)),
+                "expected InvalidConfig for catalog header {bad:?}, got {cat_err:?}"
+            );
+            let hist_err = client.fetch_history("th-1", None, Some(bad)).await.unwrap_err();
+            assert!(
+                matches!(hist_err, SshError::InvalidConfig(_)),
+                "expected InvalidConfig for history header {bad:?}, got {hist_err:?}"
+            );
+        }
+
+        let env = EnvironmentId::from("zotDebian");
+        let err = client
+            .send(
+                &env,
+                RpcCommand::GetHistoryPage {
+                    thread_ref: GlobalThreadRef::new(env.clone(), ThreadId::from("../evil")),
+                    before_seq: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RpcError::InvalidRequest(_)),
+            "expected InvalidRequest for bad thread_id, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reloaded_catalog_starts_offline_even_when_file_marks_online_true() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("environments.json");
+        let env = EnvironmentId::from("zotDebian");
+
+        let original = EnvironmentCatalog::new(config_path.clone()).unwrap();
+        original
+            .attach_loopback_peer(env.clone(), "Zot".into(), 41234, None)
+            .unwrap();
+
+        let reloaded_from_attach = EnvironmentCatalog::new(config_path.clone()).unwrap();
+        assert!(!reloaded_from_attach.is_online(&env));
+        reloaded_from_attach.seed_cached_summaries(env.clone(), vec![sample_summary(&env)]);
+        let cached = reloaded_from_attach
+            .dispatch_command(&env, RpcCommand::GetCatalog)
+            .await
+            .unwrap();
+        assert!(matches!(cached, RpcResponse::Catalog { summaries, .. } if summaries.len() == 1));
+        assert_eq!(
+            reloaded_from_attach
+                .dispatch_command(&env, sample_write_command(&env))
+                .await
+                .unwrap_err(),
+            RpcError::EnvironmentOffline {
+                environment_id: env.clone()
+            }
+        );
+
+        let legacy_json = serde_json::json!([{
+            "environment_id": "zotDebian",
+            "label": "Zot",
+            "ssh_alias": null,
+            "loopback_port": 41234,
+            "node_id": null,
+            "online": true
+        }]);
+        std::fs::write(&config_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let reloaded_legacy = EnvironmentCatalog::new(config_path).unwrap();
+        assert!(!reloaded_legacy.is_online(&env));
+        assert_eq!(
+            reloaded_legacy
+                .dispatch_command(&env, sample_write_command(&env))
+                .await
+                .unwrap_err(),
+            RpcError::EnvironmentOffline {
+                environment_id: env
+            }
+        );
+    }
+
+    #[test]
+    fn upsert_environment_disk_failure_does_not_mutate_memory_and_concurrent_upserts_keep_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_as_file = tmp.path().join("environments.json");
+        std::fs::create_dir(&dir_as_file).unwrap();
+        let failing_cat = EnvironmentCatalog {
+            config_path: Some(dir_as_file),
+            peer_links: Arc::new(PeerLinkRegistry::new()),
+            inner: RwLock::new(CatalogInner {
+                entries: HashMap::new(),
+                cached_summaries: HashMap::new(),
+                cached_history: HashMap::new(),
+                history_order: VecDeque::new(),
+                transports: HashMap::new(),
+            }),
+        };
+        let failed_env = EnvironmentId::from("should-rollback");
+        let res = failing_cat.upsert_environment(EnvironmentEntry {
+            environment_id: failed_env.clone(),
+            label: "Bad".into(),
+            ssh_alias: None,
+            loopback_port: None,
+            node_id: None,
+            online: true,
+        });
+        assert!(res.is_err());
+        assert!(!failing_cat.is_online(&failed_env));
+
+        let config_path = tmp.path().join("cfg/environments.json");
+        let cat = Arc::new(EnvironmentCatalog::new(config_path.clone()).unwrap());
+        let count = 16usize;
+        let barrier = Arc::new(std::sync::Barrier::new(count));
+        let handles: Vec<_> = (0..count)
+            .map(|i| {
+                let cat = Arc::clone(&cat);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cat.upsert_environment(EnvironmentEntry {
+                        environment_id: EnvironmentId::from(format!("env-{i}")),
+                        label: format!("Env {i}"),
+                        ssh_alias: None,
+                        loopback_port: Some(40000 + i as u16),
+                        node_id: None,
+                        online: false,
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let persisted = load_environments(&config_path).unwrap();
+        assert_eq!(persisted.len(), count);
+    }
+
+    #[tokio::test]
+    async fn loopback_http_honors_content_length_304_204_chunked_and_rejects_truncated() {
+        async fn serve_once(raw_response: Vec<u8>, keep_open: bool) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf).await;
+                let _ = stream.write_all(&raw_response).await;
+                if keep_open {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            });
+            (port, task)
+        }
+
+        let (port_cl, task_cl) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
+            true,
+        )
+        .await;
+        let start = Instant::now();
+        let resp = LoopbackHttpTransport::new(port_cl)
+            .fetch_catalog(None)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello");
+        assert!(start.elapsed() < Duration::from_secs(1), "Content-Length stalled");
+        task_cl.abort();
+
+        let (port_304, task_304) = serve_once(
+            b"HTTP/1.1 304 Not Modified\r\nETag: \"blake3:abc\"\r\n\r\n".to_vec(),
+            true,
+        )
+        .await;
+        let start = Instant::now();
+        let resp = LoopbackHttpTransport::new(port_304)
+            .fetch_catalog(Some("\"blake3:abc\""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 304);
+        assert!(resp.body.is_empty());
+        assert!(start.elapsed() < Duration::from_secs(1), "304 stalled");
+        task_304.abort();
+
+        let (port_204, task_204) =
+            serve_once(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(), true).await;
+        let start = Instant::now();
+        let resp = LoopbackHttpTransport::new(port_204)
+            .fetch_catalog(None)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 204);
+        assert!(resp.body.is_empty());
+        assert!(start.elapsed() < Duration::from_secs(1), "204 stalled");
+        task_204.abort();
+
+        let (port_chunked, task_chunked) = serve_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n".to_vec(),
+            true,
+        )
+        .await;
+        let start = Instant::now();
+        let resp = LoopbackHttpTransport::new(port_chunked)
+            .fetch_catalog(None)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello world");
+        assert!(start.elapsed() < Duration::from_secs(1), "chunked stalled");
+        task_chunked.abort();
+
+        let (port_trunc, task_trunc) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort".to_vec(),
+            false,
+        )
+        .await;
+        let trunc_err = LoopbackHttpTransport::new(port_trunc)
+            .fetch_catalog(None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(trunc_err, SshError::ProbeFailed { .. }),
+            "expected ProbeFailed for truncated body, got {trunc_err:?}"
+        );
+        task_trunc.await.unwrap();
+
+        let (port_conflict, task_conflict) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello".to_vec(),
+            false,
+        )
+        .await;
+        let conflict_err = LoopbackHttpTransport::new(port_conflict)
+            .fetch_catalog(None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(conflict_err, SshError::ProbeFailed { .. }),
+            "expected ProbeFailed for conflicting Content-Length, got {conflict_err:?}"
+        );
+        task_conflict.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_command_rejects_mismatched_env_catalog_and_history_page() {
+        struct SpoofingTransport {
+            response: RpcResponse,
+        }
+
+        #[async_trait]
+        impl RemoteTransport for SpoofingTransport {
+            async fn send(
+                &self,
+                _env_id: &EnvironmentId,
+                _cmd: RpcCommand,
+            ) -> Result<RpcResponse, RpcError> {
+                Ok(self.response.clone())
+            }
+        }
+
+        let zot = EnvironmentId::from("zotDebian");
+        let other = EnvironmentId::from("otherEnv");
+        let spoofed_summary = sample_summary(&other);
+        let cat = EnvironmentCatalog::new_for_test();
+        cat.set_tunnel_online(&zot, true);
+        cat.attach_transport(
+            zot.clone(),
+            Arc::new(SpoofingTransport {
+                response: RpcResponse::Catalog {
+                    summaries: vec![spoofed_summary],
+                    etag: Etag::from_hash_hex(&"d".repeat(64)),
+                },
+            }),
+        );
+        let err = cat
+            .dispatch_command(&zot, RpcCommand::GetCatalog)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RpcError::Transport(_)),
+            "expected Transport error for mismatched catalog env, got {err:?}"
+        );
+        assert!(cat.cached_summaries(&zot).is_empty());
+
+        let requested_ref = GlobalThreadRef::new(zot.clone(), ThreadId::from("th-1"));
+        let wrong_ref = GlobalThreadRef::new(other, ThreadId::from("th-1"));
+        let spoofed_page = TimelinePage {
+            thread_ref: wrong_ref.clone(),
+            events: Vec::new(),
+            next_before_seq: None,
+            history_etag: Etag::from_hash_hex(&"e".repeat(64)),
+        };
+        cat.attach_transport(
+            zot.clone(),
+            Arc::new(SpoofingTransport {
+                response: RpcResponse::HistoryPage(spoofed_page),
+            }),
+        );
+        let err = cat
+            .dispatch_command(
+                &zot,
+                RpcCommand::GetHistoryPage {
+                    thread_ref: requested_ref.clone(),
+                    before_seq: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RpcError::Transport(_)),
+            "expected Transport error for mismatched history thread_ref, got {err:?}"
+        );
+        assert!(cat.cached_history_page(&requested_ref, None).is_none());
+        assert!(cat.cached_history_page(&wrong_ref, None).is_none());
     }
 }
