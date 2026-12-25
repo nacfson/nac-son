@@ -309,11 +309,10 @@ async fn stream_deltas(
         }
     };
     if truncated {
+        let latest_seq = replay.last().map(|e| e.seq).unwrap_or(since);
         let _ = write_frame(
             stream,
-            &RpcResponse::Error(RpcError::InvalidRequest(
-                "delta cursor older than 1000-event replay window; resync required".into(),
-            )),
+            &RpcResponse::Error(RpcError::DeltaReplayTruncated { latest_seq }),
         )
         .await;
         return;

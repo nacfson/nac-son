@@ -826,11 +826,16 @@ async fn subscribe_deltas_truncation_closes_ws_1013_and_rejects_unix_rpc() {
     assert_eq!(reason, "replay_truncated:resync_required");
 
     let rpc_err = match UnixRpcClient::subscribe_deltas(&sock_path, SeqCursor(0)).await {
-        Ok(_) => panic!("expected InvalidRequest error for truncated replay window"),
+        Ok(_) => panic!("expected DeltaReplayTruncated error for truncated replay window"),
         Err(err) => err,
     };
     assert!(
-        matches!(rpc_err, DaemonError::Rpc(RpcError::InvalidRequest(ref msg)) if msg.contains("resync required")),
+        matches!(
+            rpc_err,
+            DaemonError::Rpc(RpcError::DeltaReplayTruncated {
+                latest_seq: SeqCursor(1_005)
+            })
+        ),
         "unexpected rpc error: {rpc_err:?}"
     );
 

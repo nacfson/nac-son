@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use nacson_proto::{
     EnvironmentId, Etag, GlobalThreadRef, RpcCommand, RpcError, RpcResponse, SeqCursor,
-    ThreadSummary, TimelineEvent, TimelinePage,
+    ThreadSummary, TimelineEvent, TimelinePage, WorkerMail,
 };
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -179,24 +179,30 @@ impl ClientShared {
         }
     }
 
-    async fn resync_after_truncation(&self) {
+    async fn resync_after_truncation(&self, latest_seq: SeqCursor) -> bool {
         self.invalidate_caches();
-        self.fan_out(ClientStreamEvent::ResyncRequired);
-        if let Ok(RpcResponse::Catalog { summaries, etag }) = rpc_roundtrip(
+        let Ok(RpcResponse::Catalog { summaries, etag }) = rpc_roundtrip(
             &self.socket_path,
             &RpcCommand::GetCatalogConditional {
                 if_none_match: None,
             },
         )
         .await
-        {
-            if let Some(max_seq) = summaries.iter().map(|s| s.last_seq.0).max() {
-                self.advance_seq(max_seq);
-            }
-            let arc = Arc::new(summaries);
-            *self.catalog_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(CachedCatalog { etag, summaries: arc });
+        else {
+            return false;
+        };
+        let arc = Arc::new(summaries);
+        let mut cache = self.catalog_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.is_none() {
+            *cache = Some(CachedCatalog {
+                etag,
+                summaries: arc,
+            });
         }
+        drop(cache);
+        self.advance_seq(latest_seq.0);
+        self.fan_out(ClientStreamEvent::ResyncRequired);
+        true
     }
 }
 
@@ -267,8 +273,8 @@ impl LocalDaemonClient {
                 shared.connected.store(true, Ordering::Release);
                 Some(stream)
             }
-            Err(ClientError::Rpc(ref err)) if is_replay_truncated(err) => {
-                shared.resync_after_truncation().await;
+            Err(ClientError::Rpc(RpcError::DeltaReplayTruncated { latest_seq })) => {
+                shared.resync_after_truncation(latest_seq).await;
                 None
             }
             Err(err) => return Err(err),
@@ -429,14 +435,10 @@ impl LocalDaemonClient {
 
     pub async fn send_command(
         &self,
-        _env: &EnvironmentId,
+        env: &EnvironmentId,
         cmd: RpcCommand,
     ) -> Result<RpcResponse, RpcError> {
-        if matches!(cmd, RpcCommand::SubscribeDeltas { .. }) {
-            return Err(RpcError::InvalidRequest(
-                "use subscribe_window for delta streams".into(),
-            ));
-        }
+        validate_command_env(env, &cmd)?;
         let resp = rpc_roundtrip(&self.shared.socket_path, &cmd)
             .await
             .map_err(|err| RpcError::Transport(err.to_string()))?;
@@ -530,9 +532,12 @@ async fn run_delta_supervisor(
                     active_stream = Some(stream);
                     continue;
                 }
-                Err(ClientError::Rpc(ref err)) if is_replay_truncated(err) => {
+                Err(ClientError::Rpc(RpcError::DeltaReplayTruncated { latest_seq })) => {
                     shared.connected.store(false, Ordering::Release);
-                    shared.resync_after_truncation().await;
+                    if shared.resync_after_truncation(latest_seq).await {
+                        backoff = INITIAL_RECONNECT_BACKOFF;
+                        continue;
+                    }
                 }
                 Err(_) => {
                     shared.connected.store(false, Ordering::Release);
@@ -667,12 +672,50 @@ pub(crate) async fn read_frame_bytes(stream: &mut UnixStream) -> Result<Option<V
     Ok(Some(payload))
 }
 
-fn is_replay_truncated(err: &RpcError) -> bool {
-    matches!(
-        err,
-        RpcError::InvalidRequest(msg)
-            if msg.contains("replay window") || msg.contains("resync required")
-    )
+fn validate_command_env(env: &EnvironmentId, cmd: &RpcCommand) -> Result<(), RpcError> {
+    if env.as_str().trim().is_empty() {
+        return Err(RpcError::InvalidRequest(
+            "environment_id must not be empty".into(),
+        ));
+    }
+    let target_env = match cmd {
+        RpcCommand::SubscribeDeltas { .. } => {
+            return Err(RpcError::InvalidRequest(
+                "use subscribe_window for delta streams".into(),
+            ));
+        }
+        RpcCommand::GetCatalog | RpcCommand::GetCatalogConditional { .. } => return Ok(()),
+        RpcCommand::CreateThread { .. } => {
+            let local = EnvironmentId::local();
+            if *env != local {
+                return Err(RpcError::InvalidRequest(format!(
+                    "CreateThread targets local environment '{local}', not '{env}'"
+                )));
+            }
+            return Ok(());
+        }
+        RpcCommand::GetHistoryPage { thread_ref, .. }
+        | RpcCommand::GetHistoryPageConditional { thread_ref, .. }
+        | RpcCommand::AppendPrompt { thread_ref, .. }
+        | RpcCommand::ResolveGate { thread_ref, .. }
+        | RpcCommand::SetPinned { thread_ref, .. }
+        | RpcCommand::SnoozeThread { thread_ref, .. }
+        | RpcCommand::SettleThread { thread_ref }
+        | RpcCommand::GetDiffSnapshot { thread_ref }
+        | RpcCommand::ExpandFilePatch { thread_ref, .. }
+        | RpcCommand::SwitchThreadDriver { thread_ref, .. } => &thread_ref.environment_id,
+        RpcCommand::DeliverWorkerMail { mail } => match mail {
+            WorkerMail::WorkerDone { child, .. }
+            | WorkerMail::WorkerFailed { child, .. }
+            | WorkerMail::DecisionGateRequested { child, .. } => &child.environment_id,
+        },
+    };
+    if target_env != env {
+        return Err(RpcError::InvalidRequest(format!(
+            "command targets environment '{target_env}', expected '{env}'"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1017,10 +1060,9 @@ mod tests {
                             let resp = if call_num == 1 {
                                 RpcResponse::Deltas { events: Vec::new() }
                             } else if since.0 < 1500 {
-                                RpcResponse::Error(RpcError::InvalidRequest(
-                                    "delta cursor older than 1000-event replay window; resync required"
-                                        .into(),
-                                ))
+                                RpcResponse::Error(RpcError::DeltaReplayTruncated {
+                                    latest_seq: SeqCursor(1500),
+                                })
                             } else {
                                 RpcResponse::Deltas {
                                     events: vec![TimelineEvent {
@@ -1122,6 +1164,496 @@ mod tests {
             Arc::ptr_eq(&after, &after_hit),
             "post-resync catalog fetch must reuse refreshed Arc on NotModified"
         );
+        client.shutdown();
+        server.abort();
+    }
+
+    async fn write_test_response(stream: &mut UnixStream, resp: &RpcResponse) {
+        let bytes = postcard::to_allocvec(resp).unwrap();
+        let _ = stream.write_all(&(bytes.len() as u32).to_be_bytes()).await;
+        let _ = stream.write_all(&bytes).await;
+        let _ = stream.flush().await;
+    }
+
+    async fn read_test_command(stream: &mut UnixStream) -> Option<RpcCommand> {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await.ok()?;
+        let req_len = u32::from_be_bytes(len_buf) as usize;
+        let mut req = vec![0u8; req_len];
+        stream.read_exact(&mut req).await.ok()?;
+        postcard::from_bytes(&req).ok()
+    }
+
+    fn test_summary(env_id: &str, thread_id: &str, last_seq: u64, etag_hex: char) -> ThreadSummary {
+        ThreadSummary::new_bounded(
+            GlobalThreadRef::new(EnvironmentId::from(env_id), ThreadId::from(thread_id)),
+            thread_id.into(),
+            ThreadKindTag::WorktreeAgent,
+            None,
+            ShelfBucket::Working,
+            false,
+            false,
+            None,
+            None,
+            Etag::from_hash_hex(&etag_hex.to_string().repeat(64)),
+            SeqCursor(last_seq),
+        )
+    }
+
+    #[tokio::test]
+    async fn client_resync_uses_local_truncated_seq_ignoring_higher_remote_catalog_seq() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("trunc-remote.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let drop_first_stream = Arc::new(tokio::sync::Notify::new());
+        let drop_trigger = Arc::clone(&drop_first_stream);
+        let sub_calls = Arc::new(AtomicUsize::new(0));
+        let observed_resumed_since = Arc::new(Mutex::new(None));
+        let observed_since_ref = Arc::clone(&observed_resumed_since);
+
+        let server = tokio::spawn(async move {
+            let cat_etag = Etag::from_hash_hex(&"c".repeat(64));
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let drop_first_stream = Arc::clone(&drop_first_stream);
+                let sub_calls = Arc::clone(&sub_calls);
+                let observed_resumed_since = Arc::clone(&observed_resumed_since);
+                let cat_etag = cat_etag.clone();
+                tokio::spawn(async move {
+                    let Some(cmd) = read_test_command(&mut stream).await else {
+                        return;
+                    };
+                    match cmd {
+                        RpcCommand::SubscribeDeltas { since } => {
+                            let call_num = sub_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                            if call_num == 1 {
+                                write_test_response(
+                                    &mut stream,
+                                    &RpcResponse::Deltas { events: Vec::new() },
+                                )
+                                .await;
+                                drop_first_stream.notified().await;
+                            } else if since.0 < 1_050 {
+                                write_test_response(
+                                    &mut stream,
+                                    &RpcResponse::Error(RpcError::DeltaReplayTruncated {
+                                        latest_seq: SeqCursor(1_050),
+                                    }),
+                                )
+                                .await;
+                            } else {
+                                *observed_resumed_since
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = Some(since);
+                                write_test_response(
+                                    &mut stream,
+                                    &RpcResponse::Deltas {
+                                        events: vec![TimelineEvent {
+                                            seq: SeqCursor(1_051),
+                                            thread_ref: GlobalThreadRef::new(
+                                                EnvironmentId::local(),
+                                                ThreadId::from("local-th"),
+                                            ),
+                                            timestamp_ms: 1_051,
+                                            body: TimelineEventBody::Settled,
+                                        }],
+                                    },
+                                )
+                                .await;
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                        }
+                        RpcCommand::GetCatalogConditional { if_none_match } => {
+                            let resp = if if_none_match.as_ref() == Some(&cat_etag) {
+                                RpcResponse::NotModified { etag: cat_etag }
+                            } else {
+                                RpcResponse::Catalog {
+                                    summaries: vec![
+                                        test_summary("local", "local-th", 1_050, '1'),
+                                        test_summary("zotDebian", "remote-th", 50_000, '2'),
+                                    ],
+                                    etag: cat_etag,
+                                }
+                            };
+                            write_test_response(&mut stream, &resp).await;
+                        }
+                        _ => {
+                            write_test_response(
+                                &mut stream,
+                                &RpcResponse::Error(RpcError::InvalidRequest("unexpected".into())),
+                            )
+                            .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = timeout(Duration::from_secs(5), LocalDaemonClient::connect(sock))
+            .await
+            .expect("connect timed out")
+            .unwrap();
+        let mut sub = client.subscribe_window();
+        drop_trigger.notify_one();
+
+        let ev = timeout(Duration::from_secs(2), sub.recv_event())
+            .await
+            .expect("expected ResyncRequired after DeltaReplayTruncated")
+            .expect("subscription unexpectedly closed");
+        assert_eq!(ev, ClientStreamEvent::ResyncRequired);
+
+        let resumed = recv_delta_within(&mut sub, 2).await;
+        assert_eq!(resumed.seq, SeqCursor(1_051));
+        assert_eq!(
+            *observed_since_ref.lock().unwrap_or_else(|e| e.into_inner()),
+            Some(SeqCursor(1_050)),
+            "resync must resume from local DeltaReplayTruncated latest_seq, not remote peer seq"
+        );
+        assert_eq!(client.shared.last_seen_seq(), SeqCursor(1_051));
+
+        client.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_resync_orders_catalog_refresh_before_resync_event_and_preserves_concurrent_cache()
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("trunc-order.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let drop_first_stream = Arc::new(tokio::sync::Notify::new());
+        let drop_trigger = Arc::clone(&drop_first_stream);
+        let resync_cat_entered = Arc::new(tokio::sync::Notify::new());
+        let resync_cat_entered_rx = Arc::clone(&resync_cat_entered);
+        let release_resync_cat = Arc::new(tokio::sync::Notify::new());
+        let release_resync_cat_tx = Arc::clone(&release_resync_cat);
+        let sub_calls = Arc::new(AtomicUsize::new(0));
+        let cat_calls = Arc::new(AtomicUsize::new(0));
+
+        let server = tokio::spawn(async move {
+            let initial_etag = Etag::from_hash_hex(&"0".repeat(64));
+            let stale_resync_etag = Etag::from_hash_hex(&"1".repeat(64));
+            let newer_etag = Etag::from_hash_hex(&"2".repeat(64));
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let drop_first_stream = Arc::clone(&drop_first_stream);
+                let resync_cat_entered = Arc::clone(&resync_cat_entered);
+                let release_resync_cat = Arc::clone(&release_resync_cat);
+                let sub_calls = Arc::clone(&sub_calls);
+                let cat_calls = Arc::clone(&cat_calls);
+                let initial_etag = initial_etag.clone();
+                let stale_resync_etag = stale_resync_etag.clone();
+                let newer_etag = newer_etag.clone();
+                tokio::spawn(async move {
+                    let Some(cmd) = read_test_command(&mut stream).await else {
+                        return;
+                    };
+                    match cmd {
+                        RpcCommand::SubscribeDeltas { since } => {
+                            let call_num = sub_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                            if call_num == 1 {
+                                write_test_response(
+                                    &mut stream,
+                                    &RpcResponse::Deltas { events: Vec::new() },
+                                )
+                                .await;
+                                drop_first_stream.notified().await;
+                            } else if since.0 < 1_050 {
+                                write_test_response(
+                                    &mut stream,
+                                    &RpcResponse::Error(RpcError::DeltaReplayTruncated {
+                                        latest_seq: SeqCursor(1_050),
+                                    }),
+                                )
+                                .await;
+                            } else {
+                                write_test_response(
+                                    &mut stream,
+                                    &RpcResponse::Deltas {
+                                        events: vec![TimelineEvent {
+                                            seq: SeqCursor(1_051),
+                                            thread_ref: GlobalThreadRef::new(
+                                                EnvironmentId::local(),
+                                                ThreadId::from("local-th"),
+                                            ),
+                                            timestamp_ms: 1_051,
+                                            body: TimelineEventBody::Settled,
+                                        }],
+                                    },
+                                )
+                                .await;
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                        }
+                        RpcCommand::GetCatalogConditional { if_none_match } => {
+                            let call_num = cat_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                            let resp = match call_num {
+                                1 => RpcResponse::Catalog {
+                                    summaries: vec![test_summary("local", "old-th", 1, '0')],
+                                    etag: initial_etag,
+                                },
+                                2 => RpcResponse::Error(RpcError::Internal("transient".into())),
+                                3 => {
+                                    resync_cat_entered.notify_one();
+                                    let _ = timeout(
+                                        Duration::from_secs(5),
+                                        release_resync_cat.notified(),
+                                    )
+                                    .await;
+                                    RpcResponse::Catalog {
+                                        summaries: vec![test_summary("local", "stale-th", 1_050, '1')],
+                                        etag: stale_resync_etag,
+                                    }
+                                }
+                                _ => {
+                                    if if_none_match.as_ref() == Some(&newer_etag) {
+                                        RpcResponse::NotModified { etag: newer_etag }
+                                    } else {
+                                        RpcResponse::Catalog {
+                                            summaries: vec![test_summary(
+                                                "local", "newer-th", 1_051, '2',
+                                            )],
+                                            etag: newer_etag,
+                                        }
+                                    }
+                                }
+                            };
+                            write_test_response(&mut stream, &resp).await;
+                        }
+                        _ => {
+                            write_test_response(
+                                &mut stream,
+                                &RpcResponse::Error(RpcError::InvalidRequest("unexpected".into())),
+                            )
+                            .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = timeout(Duration::from_secs(5), LocalDaemonClient::connect(sock))
+            .await
+            .expect("connect timed out")
+            .unwrap();
+        let _initial = timeout(Duration::from_secs(5), client.fetch_catalog())
+            .await
+            .expect("initial fetch timed out")
+            .unwrap();
+        let mut sub = client.subscribe_window();
+        drop_trigger.notify_one();
+
+        timeout(Duration::from_secs(5), resync_cat_entered_rx.notified())
+            .await
+            .expect("resync did not retry catalog fetch after transient error");
+        assert!(
+            timeout(Duration::from_millis(120), sub.recv_event())
+                .await
+                .is_err(),
+            "ResyncRequired must not be emitted before catalog refresh succeeds"
+        );
+        let newer = timeout(Duration::from_secs(5), client.fetch_catalog())
+            .await
+            .expect("concurrent fetch_catalog timed out")
+            .unwrap();
+        assert_eq!(newer[0].thread_ref.thread_id.as_str(), "newer-th");
+
+        release_resync_cat_tx.notify_one();
+        let ev = timeout(Duration::from_secs(5), sub.recv_event())
+            .await
+            .expect("expected ResyncRequired after catalog refresh completed")
+            .expect("subscription unexpectedly closed");
+        assert_eq!(ev, ClientStreamEvent::ResyncRequired);
+        let resumed = recv_delta_within(&mut sub, 5).await;
+        assert_eq!(resumed.seq, SeqCursor(1_051));
+
+        let after = timeout(Duration::from_secs(5), client.fetch_catalog())
+            .await
+            .expect("post-resync fetch_catalog timed out")
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&newer, &after),
+            "slower resync catalog write must not clobber newer concurrent catalog entry"
+        );
+        assert!(
+            timeout(Duration::from_millis(120), sub.recv_event())
+                .await
+                .is_err(),
+            "ResyncRequired must only be emitted once per truncation recovery"
+        );
+
+        client.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_command_rejects_empty_and_mismatched_environment_id_before_socket_io() {
+        use std::sync::atomic::AtomicUsize;
+
+        use nacson_proto::WorkerMail;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("env-check.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let non_stream_requests = Arc::new(AtomicUsize::new(0));
+        let non_stream_requests_ref = Arc::clone(&non_stream_requests);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let non_stream_requests = Arc::clone(&non_stream_requests);
+                tokio::spawn(async move {
+                    let Some(cmd) = read_test_command(&mut stream).await else {
+                        return;
+                    };
+                    if matches!(cmd, RpcCommand::SubscribeDeltas { .. }) {
+                        write_test_response(
+                            &mut stream,
+                            &RpcResponse::Deltas { events: Vec::new() },
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    } else {
+                        non_stream_requests.fetch_add(1, Ordering::AcqRel);
+                        write_test_response(
+                            &mut stream,
+                            &RpcResponse::Ack { seq: SeqCursor(1) },
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+
+        let client = timeout(Duration::from_secs(5), LocalDaemonClient::connect(sock))
+            .await
+            .expect("connect timed out")
+            .unwrap();
+        let local = EnvironmentId::local();
+        let remote = EnvironmentId::from("zotDebian");
+        let local_ref = GlobalThreadRef::new(local.clone(), ThreadId::from("th-1"));
+        let remote_ref = GlobalThreadRef::new(remote.clone(), ThreadId::from("th-2"));
+
+        for empty in ["", "   "] {
+            let err = client
+                .send_command(&EnvironmentId::from(empty), RpcCommand::GetCatalog)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, RpcError::InvalidRequest(_)),
+                "expected InvalidRequest for empty env {empty:?}, got {err:?}"
+            );
+        }
+
+        let mismatched_cmds = vec![
+            RpcCommand::GetHistoryPage {
+                thread_ref: local_ref.clone(),
+                before_seq: None,
+            },
+            RpcCommand::GetHistoryPageConditional {
+                thread_ref: local_ref.clone(),
+                before_seq: None,
+                if_none_match: None,
+            },
+            RpcCommand::AppendPrompt {
+                thread_ref: local_ref.clone(),
+                text: "hi".into(),
+                trigger_source: TriggerSource::Operator,
+            },
+            RpcCommand::ResolveGate {
+                thread_ref: local_ref.clone(),
+                gate_id: "g-1".into(),
+                approved: true,
+                answer: None,
+            },
+            RpcCommand::SetPinned {
+                thread_ref: local_ref.clone(),
+                pinned: true,
+            },
+            RpcCommand::SnoozeThread {
+                thread_ref: local_ref.clone(),
+                snoozed: true,
+            },
+            RpcCommand::SettleThread {
+                thread_ref: local_ref.clone(),
+            },
+            RpcCommand::GetDiffSnapshot {
+                thread_ref: local_ref.clone(),
+            },
+            RpcCommand::ExpandFilePatch {
+                thread_ref: local_ref.clone(),
+                rel_path: "a.rs".into(),
+            },
+            RpcCommand::SwitchThreadDriver {
+                thread_ref: local_ref,
+                driver: DriverKind::ClaudeStreamJson {
+                    binary: "claude".into(),
+                },
+            },
+            RpcCommand::CreateThread {
+                thread_id: ThreadId::from("new-1"),
+                title: "t".into(),
+                kind: ThreadKind::BotGroupRoom {
+                    participants: vec!["a".into()],
+                    lead_bot: "a".into(),
+                    max_bot_turns: 1,
+                },
+                provenance: None,
+                pinned: false,
+            },
+        ];
+
+        for cmd in mismatched_cmds {
+            let err = client.send_command(&remote, cmd).await.unwrap_err();
+            assert!(
+                matches!(err, RpcError::InvalidRequest(_)),
+                "expected InvalidRequest for mismatched env, got {err:?}"
+            );
+        }
+
+        let mismatched_mail = vec![
+            WorkerMail::WorkerDone {
+                child: remote_ref.clone(),
+                diff_added: 1,
+                diff_removed: 0,
+                summary: "done".into(),
+            },
+            WorkerMail::WorkerFailed {
+                child: remote_ref.clone(),
+                reason: "boom".into(),
+            },
+            WorkerMail::DecisionGateRequested {
+                child: remote_ref,
+                gate_id: "g-2".into(),
+                question: "proceed?".into(),
+            },
+        ];
+        for mail in mismatched_mail {
+            let err = client
+                .send_command(&local, RpcCommand::DeliverWorkerMail { mail })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, RpcError::InvalidRequest(_)),
+                "expected InvalidRequest for mismatched worker mail env, got {err:?}"
+            );
+        }
+
+        assert_eq!(
+            non_stream_requests_ref.load(Ordering::Acquire),
+            0,
+            "invalid env commands must fail before touching the Unix socket"
+        );
+
         client.shutdown();
         server.abort();
     }

@@ -251,5 +251,14 @@ mod tests {
             postcard::from_bytes::<TimelineEventBody>(&body_bytes).unwrap(),
             body
         );
+
+        let trunc = RpcResponse::Error(RpcError::DeltaReplayTruncated {
+            latest_seq: SeqCursor(1_050),
+        });
+        let trunc_bytes = postcard::to_allocvec(&trunc).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<RpcResponse>(&trunc_bytes).unwrap(),
+            trunc
+        );
     }
 }

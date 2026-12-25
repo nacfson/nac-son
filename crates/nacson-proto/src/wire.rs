@@ -110,6 +110,8 @@ pub enum RpcError {
     Transport(String),
     #[error("internal error: {0}")]
     Internal(String),
+    #[error("delta replay truncated; latest local seq is {latest_seq}")]
+    DeltaReplayTruncated { latest_seq: SeqCursor },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
