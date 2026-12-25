@@ -118,11 +118,22 @@ impl TerminalGridAdapter {
         became_dirty
     }
 
+    pub fn mark_frame_painted(&mut self) -> usize {
+        self.pending_replenish_bytes
+    }
+
+    pub fn complete_rendered_frame(&mut self, painted_bytes: usize) -> (usize, bool) {
+        let drained = painted_bytes.min(self.pending_replenish_bytes);
+        self.pending_replenish_bytes -= drained;
+        self.total_replenished_bytes = self.total_replenished_bytes.saturating_add(drained as u64);
+        let has_remaining = self.pending_replenish_bytes > 0;
+        self.frame_dirty = has_remaining;
+        (drained, has_remaining)
+    }
+
     pub fn complete_frame_render(&mut self) -> usize {
-        self.frame_dirty = false;
-        let bytes = std::mem::take(&mut self.pending_replenish_bytes);
-        self.total_replenished_bytes = self.total_replenished_bytes.saturating_add(bytes as u64);
-        bytes
+        let all = self.pending_replenish_bytes;
+        self.complete_rendered_frame(all).0
     }
 
     pub fn scrollback_bytes_estimate(&self) -> usize {
@@ -188,13 +199,13 @@ impl TerminalGridAdapter {
         if cols == self.cols && rows == self.rows {
             return;
         }
-        let growing_width = cols > self.cols;
         let config = config_for_dims(cols, rows);
         let max_scrolling_history = config.scrolling_history;
+        let shrinking_history = max_scrolling_history < self.max_scrolling_history;
         let dims = PtyDimensions { cols, rows };
 
-        // Shrink scrolling history before widening rows so retained memory never spikes above budget.
-        if growing_width {
+        // Shrink scrolling history before resizing whenever wider cols or taller rows lower the budget.
+        if shrinking_history {
             self.term.set_options(config);
             self.term.resize(dims);
         } else {

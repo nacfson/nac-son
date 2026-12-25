@@ -54,6 +54,26 @@ pub struct ParsedDiffHunk {
     pub new_start: u32,
     pub new_count: u32,
     pub raw_patch: String,
+    pub unified_rows: Arc<[AlignedDiffRow]>,
+    pub side_by_side_rows: Arc<[AlignedDiffRow]>,
+}
+
+impl ParsedDiffHunk {
+    pub fn rows_for_mode(&self, mode: DiffLayoutMode) -> &[AlignedDiffRow] {
+        match mode {
+            DiffLayoutMode::Unified => &self.unified_rows,
+            DiffLayoutMode::SideBySide => &self.side_by_side_rows,
+        }
+    }
+}
+
+fn finalize_hunk(mut hunk: ParsedDiffHunk) -> ParsedDiffHunk {
+    hunk.unified_rows = Arc::from(align_hunk_lines(&hunk.raw_patch, DiffLayoutMode::Unified));
+    hunk.side_by_side_rows = Arc::from(align_hunk_lines(
+        &hunk.raw_patch,
+        DiffLayoutMode::SideBySide,
+    ));
+    hunk
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,14 +206,14 @@ pub fn parse_diff_hunks(patch: &str) -> Vec<ParsedDiffHunk> {
 
         if outside_counts && is_file_metadata_line(line) {
             if let Some((hunk, _, _)) = active.take() {
-                hunks.push(hunk);
+                hunks.push(finalize_hunk(hunk));
             }
             continue;
         }
 
         if let Some((old_start, old_count, new_start, new_count)) = parse_hunk_header(line) {
             if let Some((hunk, _, _)) = active.take() {
-                hunks.push(hunk);
+                hunks.push(finalize_hunk(hunk));
             }
             active = Some((
                 ParsedDiffHunk {
@@ -203,6 +223,8 @@ pub fn parse_diff_hunks(patch: &str) -> Vec<ParsedDiffHunk> {
                     new_start,
                     new_count,
                     raw_patch: line.to_owned(),
+                    unified_rows: Arc::from([]),
+                    side_by_side_rows: Arc::from([]),
                 },
                 old_count,
                 new_count,
@@ -216,28 +238,31 @@ pub fn parse_diff_hunks(patch: &str) -> Vec<ParsedDiffHunk> {
                 hunk.raw_patch.push_str(line);
                 continue;
             }
+            if *old_rem == 0 && *new_rem == 0 {
+                continue;
+            }
             if let Some(first) = line.as_bytes().first() {
                 match first {
-                    b'-' => *old_rem = old_rem.saturating_sub(1),
-                    b'+' => *new_rem = new_rem.saturating_sub(1),
-                    b' ' => {
-                        *old_rem = old_rem.saturating_sub(1);
-                        *new_rem = new_rem.saturating_sub(1);
+                    b'-' if *old_rem > 0 => *old_rem -= 1,
+                    b'+' if *new_rem > 0 => *new_rem -= 1,
+                    b' ' if *old_rem > 0 && *new_rem > 0 => {
+                        *old_rem -= 1;
+                        *new_rem -= 1;
                     }
                     _ => continue,
                 }
                 hunk.raw_patch.push('\n');
                 hunk.raw_patch.push_str(line);
             } else if *old_rem > 0 && *new_rem > 0 {
-                *old_rem = old_rem.saturating_sub(1);
-                *new_rem = new_rem.saturating_sub(1);
+                *old_rem -= 1;
+                *new_rem -= 1;
                 hunk.raw_patch.push('\n');
             }
         }
     }
 
     if let Some((hunk, _, _)) = active {
-        hunks.push(hunk);
+        hunks.push(finalize_hunk(hunk));
     }
 
     hunks
@@ -275,7 +300,13 @@ pub fn align_hunk_lines(patch: &str, mode: DiffLayoutMode) -> Vec<AlignedDiffRow
             in_hunk = true;
             continue;
         }
-        if let Some(removed) = line.strip_prefix('-') {
+        if !in_hunk || (old_rem == 0 && new_rem == 0) {
+            flush_pending(&mut rows, &mut pending_removed, &mut pending_added);
+            continue;
+        }
+        if let Some(removed) = line.strip_prefix('-')
+            && old_rem > 0
+        {
             match mode {
                 DiffLayoutMode::Unified => rows.push(AlignedDiffRow {
                     kind: DiffRowKind::Removed,
@@ -292,8 +323,10 @@ pub fn align_hunk_lines(patch: &str, mode: DiffLayoutMode) -> Vec<AlignedDiffRow
                 }
             }
             old_line = old_line.saturating_add(1);
-            old_rem = old_rem.saturating_sub(1);
-        } else if let Some(added) = line.strip_prefix('+') {
+            old_rem -= 1;
+        } else if let Some(added) = line.strip_prefix('+')
+            && new_rem > 0
+        {
             match mode {
                 DiffLayoutMode::Unified => rows.push(AlignedDiffRow {
                     kind: DiffRowKind::Added,
@@ -307,8 +340,11 @@ pub fn align_hunk_lines(patch: &str, mode: DiffLayoutMode) -> Vec<AlignedDiffRow
                 }
             }
             new_line = new_line.saturating_add(1);
-            new_rem = new_rem.saturating_sub(1);
-        } else if let Some(context) = line.strip_prefix(' ') {
+            new_rem -= 1;
+        } else if let Some(context) = line.strip_prefix(' ')
+            && old_rem > 0
+            && new_rem > 0
+        {
             flush_pending(&mut rows, &mut pending_removed, &mut pending_added);
             rows.push(AlignedDiffRow {
                 kind: DiffRowKind::Context,
@@ -319,9 +355,9 @@ pub fn align_hunk_lines(patch: &str, mode: DiffLayoutMode) -> Vec<AlignedDiffRow
             });
             old_line = old_line.saturating_add(1);
             new_line = new_line.saturating_add(1);
-            old_rem = old_rem.saturating_sub(1);
-            new_rem = new_rem.saturating_sub(1);
-        } else if line.is_empty() && in_hunk && old_rem > 0 && new_rem > 0 {
+            old_rem -= 1;
+            new_rem -= 1;
+        } else if line.is_empty() && old_rem > 0 && new_rem > 0 {
             flush_pending(&mut rows, &mut pending_removed, &mut pending_added);
             rows.push(AlignedDiffRow {
                 kind: DiffRowKind::Context,
@@ -332,8 +368,8 @@ pub fn align_hunk_lines(patch: &str, mode: DiffLayoutMode) -> Vec<AlignedDiffRow
             });
             old_line = old_line.saturating_add(1);
             new_line = new_line.saturating_add(1);
-            old_rem = old_rem.saturating_sub(1);
-            new_rem = new_rem.saturating_sub(1);
+            old_rem -= 1;
+            new_rem -= 1;
         }
     }
 

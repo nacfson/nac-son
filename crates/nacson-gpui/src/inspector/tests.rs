@@ -516,3 +516,162 @@ async fn inspector_view_tokens_tabs_and_credit_flush_respect_theme_and_frame_bou
     assert_eq!(format_byte_size(256 * 1024), "256.0 KiB");
     assert_eq!(format_byte_size(2 * 1024 * 1024), "2.0 MiB");
 }
+
+#[test]
+fn mid_frame_pty_chunk_credits_only_painted_bytes_and_preserves_dirty_state() {
+    let mut term = TerminalGridAdapter::new(80, 24);
+    let chunk_a = b"frame-one-output\r\n";
+    let chunk_b = b"mid-frame-tail";
+
+    assert!(term.feed_bytes(chunk_a));
+    let painted_bytes = term.mark_frame_painted();
+    assert_eq!(painted_bytes, chunk_a.len());
+
+    assert!(!term.feed_bytes(chunk_b), "mid-frame arrival coalesces into active dirty state");
+    assert_eq!(term.pending_replenish_bytes(), chunk_a.len() + chunk_b.len());
+
+    let (drained_first, has_remaining) = term.complete_rendered_frame(painted_bytes);
+    assert_eq!(drained_first, chunk_a.len());
+    assert!(has_remaining, "residual mid-frame bytes must schedule another frame");
+    assert!(term.is_frame_dirty(), "frame must remain dirty until chunk_b is painted");
+    assert_eq!(term.pending_replenish_bytes(), chunk_b.len());
+    assert_eq!(term.total_replenished_bytes(), chunk_a.len() as u64);
+
+    let next_painted = term.mark_frame_painted();
+    assert_eq!(next_painted, chunk_b.len());
+    let (drained_second, has_more) = term.complete_rendered_frame(next_painted);
+    assert_eq!(drained_second, chunk_b.len());
+    assert!(!has_more);
+    assert!(!term.is_frame_dirty());
+    assert_eq!(term.pending_replenish_bytes(), 0);
+    assert_eq!(
+        term.total_replenished_bytes(),
+        (chunk_a.len() + chunk_b.len()) as u64
+    );
+}
+
+#[test]
+fn align_and_parse_ignore_preamble_and_trailing_lines_outside_hunk_counts() {
+    let patch = "\
+-preamble_removed
++preamble_added
+ preamble_context
+@@ -1 +1 @@
+-old_one
++new_one
+-trailing_removed
++trailing_added
+ trailing_context
+@@ -0,0 +1,2 @@
++ins_1
++ins_2
++trailing_ins
+-trailing_del
+ trailing_ctx
+";
+    let hunks = parse_diff_hunks(patch);
+    assert_eq!(hunks.len(), 2);
+    assert_eq!(hunks[0].rows_for_mode(DiffLayoutMode::SideBySide).len(), 1);
+    assert_eq!(hunks[0].rows_for_mode(DiffLayoutMode::Unified).len(), 2);
+    assert_eq!(hunks[1].rows_for_mode(DiffLayoutMode::SideBySide).len(), 2);
+    assert_eq!(hunks[1].rows_for_mode(DiffLayoutMode::Unified).len(), 2);
+
+    let side = align_hunk_lines(patch, DiffLayoutMode::SideBySide);
+    assert_eq!(side.len(), 3);
+    assert_eq!(side[0].kind, DiffRowKind::Modified);
+    assert_eq!(side[0].left_text.as_deref(), Some("old_one"));
+    assert_eq!(side[0].right_text.as_deref(), Some("new_one"));
+    assert_eq!(side[1].kind, DiffRowKind::Added);
+    assert_eq!(side[1].right_text.as_deref(), Some("ins_1"));
+    assert_eq!(side[2].kind, DiffRowKind::Added);
+    assert_eq!(side[2].right_text.as_deref(), Some("ins_2"));
+
+    let unified = align_hunk_lines(patch, DiffLayoutMode::Unified);
+    assert_eq!(unified.len(), 4);
+    assert_eq!(unified[0].left_text.as_deref(), Some("old_one"));
+    assert_eq!(unified[1].right_text.as_deref(), Some("new_one"));
+    assert_eq!(unified[2].right_text.as_deref(), Some("ins_1"));
+    assert_eq!(unified[3].right_text.as_deref(), Some("ins_2"));
+
+    let no_hunks = "-not_a_diff\n+also_not\n plain\n";
+    assert!(parse_diff_hunks(no_hunks).is_empty());
+    assert!(align_hunk_lines(no_hunks, DiffLayoutMode::SideBySide).is_empty());
+}
+
+#[test]
+fn terminal_resize_growing_rows_at_fixed_cols_stays_within_budget_after_flood() {
+    let mut term = TerminalGridAdapter::new(100, 30);
+    let initial_history_cap = term.max_scrolling_history();
+    let flood = vec![b'q'; 5 * 1024 * 1024];
+    for chunk in flood.chunks(64 * 1024) {
+        term.feed_bytes(chunk);
+    }
+    assert!(term.scrollback_bytes_estimate() <= PTY_RING_BUFFER_BYTES);
+
+    term.resize(100, 100);
+    assert_eq!(term.cols(), 100);
+    assert_eq!(term.rows(), 100);
+    assert!(
+        term.max_scrolling_history() < initial_history_cap,
+        "vertical viewport growth must lower scrolling history budget"
+    );
+    assert!(
+        term.scrollback_bytes_estimate() <= PTY_RING_BUFFER_BYTES,
+        "estimated memory {} exceeded 1 MiB cap after vertical resize",
+        term.scrollback_bytes_estimate()
+    );
+}
+
+#[tokio::test]
+async fn parsed_hunks_cache_aligned_rows_and_view_paginates_large_diffs() {
+    let mut large_patch = format!("@@ -1,0 +1,{} @@\n", MAX_RENDERED_DIFF_ROWS_STEP + 250);
+    for idx in 0..(MAX_RENDERED_DIFF_ROWS_STEP + 250) {
+        large_patch.push_str(&format!("+line-{idx}\n"));
+    }
+
+    let daemon = FakeDiffDaemon::start(|_, _| RpcResponse::DiffSnapshot { files: Vec::new() }).await;
+    let client = LocalDaemonClient::connect(daemon.socket_path.clone())
+        .await
+        .expect("connect fake daemon");
+    let mut controller = InspectorController::new(client, local_thread_ref("th-cache"));
+
+    let entry = sample_entry("src/big.rs", (MAX_RENDERED_DIFF_ROWS_STEP + 250) as u32, 0, Some(&large_patch));
+    controller.apply_diff_snapshot(vec![entry.clone()]);
+    let first_unified = Arc::clone(&controller.files()[0].hunks[0].unified_rows);
+    let first_side = Arc::clone(&controller.files()[0].hunks[0].side_by_side_rows);
+    assert_eq!(first_unified.len(), MAX_RENDERED_DIFF_ROWS_STEP + 250);
+    assert_eq!(first_side.len(), MAX_RENDERED_DIFF_ROWS_STEP + 250);
+
+    controller.apply_diff_snapshot(vec![entry]);
+    assert!(Arc::ptr_eq(
+        &first_unified,
+        &controller.files()[0].hunks[0].unified_rows
+    ));
+    assert!(Arc::ptr_eq(
+        &first_side,
+        &controller.files()[0].hunks[0].side_by_side_rows
+    ));
+
+    let mut view = InspectorView::new(
+        OpenCodePlexTheme::default(),
+        controller,
+        TerminalGridAdapter::new(80, 24),
+        HermesStatus::local_default(),
+    );
+    assert_eq!(
+        view.visible_row_limit_for("src/big.rs"),
+        MAX_RENDERED_DIFF_ROWS_STEP
+    );
+    assert_eq!(
+        view.expand_rendered_rows("src/big.rs"),
+        MAX_RENDERED_DIFF_ROWS_STEP * 2
+    );
+    assert_eq!(
+        view.visible_row_limit_for("src/big.rs"),
+        MAX_RENDERED_DIFF_ROWS_STEP * 2
+    );
+    assert_eq!(
+        view.visible_row_limit_for("src/other.rs"),
+        MAX_RENDERED_DIFF_ROWS_STEP
+    );
+}

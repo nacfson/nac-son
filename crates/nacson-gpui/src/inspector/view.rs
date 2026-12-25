@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use gpui::{
     Context, EventEmitter, Font, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Pixels, Render, Rgba, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
@@ -9,8 +11,7 @@ use crate::theme::{ACTIVE_ACCENT_BAR_PX, MIN_FONT_PX, OpenCodePlexTheme};
 use crate::timeline::NoticeSeverity;
 
 use super::diff::{
-    DiffFileViewState, DiffLayoutMode, InspectorController, InspectorNotice, align_hunk_lines,
-    format_byte_size,
+    DiffFileViewState, DiffLayoutMode, InspectorController, InspectorNotice, format_byte_size,
 };
 use super::pty::TerminalGridAdapter;
 use super::rows::{
@@ -22,6 +23,7 @@ pub const INSPECTOR_BODY_FONT_PX: f32 = MIN_FONT_PX;
 pub const INSPECTOR_BADGE_FONT_PX: f32 = MIN_FONT_PX;
 pub const INSPECTOR_CODE_FONT_PX: f32 = MIN_FONT_PX;
 pub const INSPECTOR_FILE_LIST_WIDTH_PX: f32 = 220.0;
+pub const MAX_RENDERED_DIFF_ROWS_STEP: usize = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InspectorTab {
@@ -76,6 +78,10 @@ pub enum InspectorEvent {
     },
     ExpandFilePatchRequested(String),
     RefreshDiffRequested,
+    ShowMoreRowsRequested {
+        path: String,
+        new_limit: usize,
+    },
     ReplenishPtyCredits {
         bytes: usize,
     },
@@ -149,6 +155,7 @@ pub struct InspectorView {
     terminal: TerminalGridAdapter,
     hermes: HermesStatus,
     credit_flush_scheduled: bool,
+    row_limits: HashMap<String, usize>,
 }
 
 impl EventEmitter<InspectorEvent> for InspectorView {}
@@ -167,6 +174,7 @@ impl InspectorView {
             terminal,
             hermes,
             credit_flush_scheduled: false,
+            row_limits: HashMap::new(),
         }
     }
 
@@ -224,6 +232,28 @@ impl InspectorView {
             cx.notify();
         }
         became_dirty
+    }
+
+    pub fn visible_row_limit_for(&self, path: &str) -> usize {
+        self.row_limits
+            .get(path)
+            .copied()
+            .unwrap_or(MAX_RENDERED_DIFF_ROWS_STEP)
+    }
+
+    pub fn expand_rendered_rows(&mut self, path: &str) -> usize {
+        let next = self
+            .visible_row_limit_for(path)
+            .saturating_add(MAX_RENDERED_DIFF_ROWS_STEP);
+        self.row_limits.insert(path.to_owned(), next);
+        next
+    }
+
+    pub fn complete_painted_pty_frame(&mut self, painted_bytes: usize) -> (usize, bool) {
+        if !self.terminal.is_frame_dirty() {
+            return (0, false);
+        }
+        self.terminal.complete_rendered_frame(painted_bytes)
     }
 
     pub fn flush_pty_frame_credits(&mut self) -> Option<usize> {
@@ -517,11 +547,22 @@ impl InspectorView {
         }
 
         if !file.hunks.is_empty() {
+            let mut remaining_budget = self.visible_row_limit_for(&entry.path);
+            let mut hidden_rows = 0usize;
+
             for (idx, hunk) in file.hunks.iter().enumerate() {
+                let rows = hunk.rows_for_mode(mode);
+                if remaining_budget == 0 {
+                    hidden_rows = hidden_rows.saturating_add(rows.len());
+                    continue;
+                }
+                let take = rows.len().min(remaining_budget);
+                remaining_budget -= take;
+                hidden_rows = hidden_rows.saturating_add(rows.len() - take);
+
                 let staged = self.controller.is_hunk_staged(&entry.path, &hunk.header);
                 let toggle_path = entry.path.clone();
                 let toggle_header = hunk.header.clone();
-                let rows = align_hunk_lines(&hunk.raw_patch, mode);
 
                 let mut hunk_box = div()
                     .flex()
@@ -549,7 +590,10 @@ impl InspectorView {
                                     .child(hunk.header.clone()),
                             )
                             .child(render_pill_button(
-                                SharedString::from(format!("inspector-hunk-stage-{idx}")),
+                                SharedString::from(format!(
+                                    "inspector-hunk-stage-{}-{idx}",
+                                    entry.path
+                                )),
                                 SharedString::from(if staged { "Staged" } else { "Stage" }),
                                 staged,
                                 tokens,
@@ -567,20 +611,51 @@ impl InspectorView {
                             )),
                     );
 
-                for row in rows {
-                    hunk_box = hunk_box.child(render_diff_row(&row, mode, tokens));
+                for row in &rows[..take] {
+                    hunk_box = hunk_box.child(render_diff_row(row, mode, tokens));
                 }
                 panel = panel.child(hunk_box);
+            }
+
+            if hidden_rows > 0 {
+                let more_path = entry.path.clone();
+                let step = hidden_rows.min(MAX_RENDERED_DIFF_ROWS_STEP);
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .p(px(10.0))
+                        .child(render_pill_button(
+                            SharedString::from(format!("inspector-show-more-rows-{}", entry.path)),
+                            SharedString::from(format!(
+                                "Show more rows (+{step} / {hidden_rows} remaining)"
+                            )),
+                            false,
+                            tokens,
+                            cx.listener(move |this, _event, _window, cx| {
+                                let new_limit = this.expand_rendered_rows(&more_path);
+                                cx.emit(InspectorEvent::ShowMoreRowsRequested {
+                                    path: more_path.clone(),
+                                    new_limit,
+                                });
+                                cx.notify();
+                            }),
+                        )),
+                );
             }
             return panel;
         }
 
-        if let Some(patch) = entry.patch.as_deref() {
-            for row in align_hunk_lines(patch, mode) {
-                panel = panel.child(render_diff_row(&row, mode, tokens));
-            }
-        }
-        panel
+        panel.child(
+            div()
+                .p(px(12.0))
+                .font(tokens.chrome_font.clone())
+                .text_size(tokens.body_font_px)
+                .text_color(tokens.muted_ink)
+                .child("No diff hunks in patch."),
+        )
     }
 
     fn render_pty_tab(&self, tokens: &InspectorChromeTokens) -> impl IntoElement {
@@ -704,10 +779,15 @@ impl Render for InspectorView {
             && !self.credit_flush_scheduled
         {
             self.credit_flush_scheduled = true;
-            cx.on_next_frame(window, |this, _window, cx| {
+            let painted_bytes = self.terminal.mark_frame_painted();
+            cx.on_next_frame(window, move |this, _window, cx| {
                 this.credit_flush_scheduled = false;
-                if let Some(bytes) = this.flush_pty_frame_credits() {
-                    cx.emit(InspectorEvent::ReplenishPtyCredits { bytes });
+                let (drained, has_remaining) = this.complete_painted_pty_frame(painted_bytes);
+                if drained > 0 {
+                    cx.emit(InspectorEvent::ReplenishPtyCredits { bytes: drained });
+                }
+                if has_remaining {
+                    cx.notify();
                 }
             });
         }
