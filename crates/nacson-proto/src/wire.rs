@@ -67,6 +67,9 @@ pub enum TimelineEventBody {
     DriverSwitched {
         driver: DriverKind,
     },
+    PullRequestLinked {
+        pr_url: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +178,23 @@ pub enum RpcCommand {
         thread_ref: GlobalThreadRef,
         driver: DriverKind,
     },
+    StopThreadRun {
+        thread_ref: GlobalThreadRef,
+    },
+    CommitWorktree {
+        thread_ref: GlobalThreadRef,
+        message: String,
+    },
+    PushWorktree {
+        thread_ref: GlobalThreadRef,
+        remote: String,
+    },
+    OpenWorktreePr {
+        thread_ref: GlobalThreadRef,
+        title: String,
+        body: String,
+        base: Option<String>,
+    },
 }
 
 impl RpcCommand {
@@ -215,5 +235,15 @@ pub enum RpcResponse {
     Error(RpcError),
     NotModified {
         etag: Etag,
+    },
+    CommitCreated {
+        commit_oid: String,
+    },
+    BranchPushed {
+        remote: String,
+        branch: String,
+    },
+    PullRequestOpened {
+        pr_url: String,
     },
 }

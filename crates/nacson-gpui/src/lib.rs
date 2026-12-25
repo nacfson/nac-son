@@ -20,11 +20,12 @@ pub use theme::{
     STRONG_FOCUS_BORDER, ThemePolarity,
 };
 pub use timeline::{
-    COMPOSER_SHORTCUT_HINT, ComposerCommand, GateResolution, MentionCandidate, NoticeSeverity,
-    THREAD_REFERENCE_VERSION, TIMELINE_BADGE_FONT_PX, TIMELINE_BODY_FONT_PX,
-    TIMELINE_CALLOUT_FONT_PX, TIMELINE_HEADER_FONT_PX, TIMELINE_META_FONT_PX, TextSegment,
-    ThreadReferencePayload, ThreadReferenceRecord, ThreadReferenceSource, TimelineChromeTokens,
-    TimelineController, TimelineView, TimelineViewEvent, UiNotice, UserThreadAction,
-    copy_thread_reference, extract_active_at_query, format_token_progress, parse_composer_input,
-    resolve_at_query, split_prose_and_callouts,
+    ActiveInputField, COMPOSER_SHORTCUT_HINT, ComposerCommand, DriverFamily, GateResolution,
+    MentionCandidate, NoticeSeverity, THREAD_REFERENCE_VERSION, TIMELINE_BADGE_FONT_PX,
+    TIMELINE_BODY_FONT_PX, TIMELINE_CALLOUT_FONT_PX, TIMELINE_HEADER_FONT_PX,
+    TIMELINE_META_FONT_PX, TextSegment, ThreadReferencePayload, ThreadReferenceRecord,
+    ThreadReferenceSource, TimelineChromeTokens, TimelineController, TimelineView,
+    TimelineViewEvent, UiNotice, UserThreadAction, apply_mention_selection, copy_thread_reference,
+    extract_active_at_query, format_token_progress, parse_composer_input, resolve_at_query,
+    resolve_at_query_with_prs, split_prose_and_callouts,
 };

@@ -107,6 +107,10 @@ pub enum CoreCommand {
         thread_id: ThreadId,
         driver: DriverKind,
     },
+    LinkPullRequest {
+        thread_id: ThreadId,
+        pr_url: String,
+    },
 }
 
 #[derive(Clone)]
@@ -347,6 +351,9 @@ impl StateStore {
                 CoreCommand::SwitchThreadDriver { thread_id, driver } => {
                     commands::apply_switch_thread_driver(&mut ctx, thread_id, driver)?
                 }
+                CoreCommand::LinkPullRequest { thread_id, pr_url } => {
+                    commands::apply_link_pull_request(&mut ctx, thread_id, pr_url)?
+                }
             };
 
             let mut staged_pages: Vec<(ThreadId, Arc<PrebuiltPayload>)> = Vec::new();
@@ -489,6 +496,22 @@ impl StateStore {
             .get(thread_id)
             .map(|rec| rec.mail_count)
             .ok_or_else(|| CoreError::ThreadNotFound(thread_id.clone()))
+    }
+
+    pub fn worktree_branch(&self, thread_id: &ThreadId) -> Result<String, CoreError> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = inner
+            .threads
+            .get(thread_id)
+            .ok_or_else(|| CoreError::ThreadNotFound(thread_id.clone()))?;
+        match &rec.kind {
+            ThreadKind::WorktreeAgent { branch, .. } => Ok(branch.clone()),
+            ThreadKind::BotSession { .. } | ThreadKind::BotGroupRoom { .. } => {
+                Err(CoreError::InvalidState(format!(
+                    "thread {thread_id} is not a WorktreeAgent"
+                )))
+            }
+        }
     }
 
     pub fn summaries(&self) -> Vec<ThreadSummary> {

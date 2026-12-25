@@ -603,6 +603,28 @@ pub(super) fn apply_switch_thread_driver(
     )
 }
 
+pub(super) fn apply_link_pull_request(
+    ctx: &mut ApplyCtx<'_>,
+    thread_id: ThreadId,
+    pr_url: String,
+) -> Result<SeqCursor, CoreError> {
+    let trimmed = pr_url.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidState(
+            "pull request URL must not be empty".into(),
+        ));
+    }
+    let rec = get_thread_cloned(ctx.threads, &thread_id)?;
+    let prev_bucket = rec.bucket();
+    ctx.emit_and_finalize(
+        rec,
+        prev_bucket,
+        TimelineEventBody::PullRequestLinked {
+            pr_url: trimmed.to_owned(),
+        },
+    )
+}
+
 fn get_thread_cloned(
     threads: &HashMap<ThreadId, ThreadRecord>,
     thread_id: &ThreadId,

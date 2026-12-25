@@ -11,7 +11,7 @@ use nacson_proto::{
     Etag, GlobalThreadRef, RpcCommand, RpcError, RpcResponse, SeqCursor, ThreadKind,
     TimelineEvent, TimelinePage, WorkerMail,
 };
-use nacson_vcs_pty::WorktreeManager;
+use nacson_vcs_pty::{VcsError, WorktreeManager};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -594,9 +594,145 @@ async fn dispatch_rpc(state: &DaemonState, cmd: RpcCommand) -> RpcResponse {
             .await
             {
                 Ok(Ok(patch)) => RpcResponse::FilePatch { rel_path, patch },
-                Ok(Err(err)) => RpcResponse::Error(RpcError::Internal(err.to_string())),
+                Ok(Err(err)) => map_vcs_err(err),
                 Err(err) => RpcResponse::Error(RpcError::Internal(err.to_string())),
             }
+        }
+        RpcCommand::StopThreadRun { thread_ref } => {
+            dispatch_local_or_remote(
+                state,
+                &thread_ref,
+                CoreCommand::SetActiveRun {
+                    thread_id: thread_ref.thread_id.clone(),
+                    run_id: None,
+                },
+                RpcCommand::StopThreadRun {
+                    thread_ref: thread_ref.clone(),
+                },
+            )
+            .await
+        }
+        RpcCommand::CommitWorktree {
+            thread_ref,
+            message,
+        } => {
+            if thread_ref.environment_id != state.env_id {
+                let env_id = thread_ref.environment_id.clone();
+                return match state
+                    .catalog
+                    .dispatch_command(
+                        &env_id,
+                        RpcCommand::CommitWorktree {
+                            thread_ref,
+                            message,
+                        },
+                    )
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => RpcResponse::Error(err),
+                };
+            }
+            let Some(wt_path) = state.worktree_path(&thread_ref.thread_id) else {
+                return RpcResponse::Error(RpcError::NotFound(format!(
+                    "worktree thread not found: {}",
+                    thread_ref.thread_id
+                )));
+            };
+            match tokio::task::spawn_blocking(move || {
+                WorktreeManager::commit_all(&wt_path, &message)
+            })
+            .await
+            {
+                Ok(Ok(commit_oid)) => RpcResponse::CommitCreated { commit_oid },
+                Ok(Err(err)) => map_vcs_err(err),
+                Err(err) => RpcResponse::Error(RpcError::Internal(err.to_string())),
+            }
+        }
+        RpcCommand::PushWorktree { thread_ref, remote } => {
+            if thread_ref.environment_id != state.env_id {
+                let env_id = thread_ref.environment_id.clone();
+                return match state
+                    .catalog
+                    .dispatch_command(&env_id, RpcCommand::PushWorktree { thread_ref, remote })
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => RpcResponse::Error(err),
+                };
+            }
+            let Some(wt_path) = state.worktree_path(&thread_ref.thread_id) else {
+                return RpcResponse::Error(RpcError::NotFound(format!(
+                    "worktree thread not found: {}",
+                    thread_ref.thread_id
+                )));
+            };
+            let branch = match state.store.worktree_branch(&thread_ref.thread_id) {
+                Ok(branch) => branch,
+                Err(err) => return map_core_err(err),
+            };
+            let remote_clone = remote.clone();
+            let branch_clone = branch.clone();
+            match tokio::task::spawn_blocking(move || {
+                WorktreeManager::push_branch(&wt_path, &remote_clone, &branch_clone)
+            })
+            .await
+            {
+                Ok(Ok(())) => RpcResponse::BranchPushed { remote, branch },
+                Ok(Err(err)) => map_vcs_err(err),
+                Err(err) => RpcResponse::Error(RpcError::Internal(err.to_string())),
+            }
+        }
+        RpcCommand::OpenWorktreePr {
+            thread_ref,
+            title,
+            body,
+            base,
+        } => {
+            if thread_ref.environment_id != state.env_id {
+                let env_id = thread_ref.environment_id.clone();
+                return match state
+                    .catalog
+                    .dispatch_command(
+                        &env_id,
+                        RpcCommand::OpenWorktreePr {
+                            thread_ref,
+                            title,
+                            body,
+                            base,
+                        },
+                    )
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => RpcResponse::Error(err),
+                };
+            }
+            let Some(wt_path) = state.worktree_path(&thread_ref.thread_id) else {
+                return RpcResponse::Error(RpcError::NotFound(format!(
+                    "worktree thread not found: {}",
+                    thread_ref.thread_id
+                )));
+            };
+            let pr_url = match tokio::task::spawn_blocking(move || {
+                WorktreeManager::create_pull_request(&wt_path, &title, &body, base.as_deref())
+            })
+            .await
+            {
+                Ok(Ok(pr_url)) => pr_url,
+                Ok(Err(err)) => return map_vcs_err(err),
+                Err(err) => return RpcResponse::Error(RpcError::Internal(err.to_string())),
+            };
+            if let Err(err) = state.apply_local_and_rebuild(
+                CoreCommand::LinkPullRequest {
+                    thread_id: thread_ref.thread_id,
+                    pr_url: pr_url.clone(),
+                },
+                None,
+            ) {
+                return RpcResponse::Error(err);
+            }
+            RpcResponse::PullRequestOpened { pr_url }
         }
     }
 }
@@ -687,6 +823,19 @@ fn mail_child_env(mail: &WorkerMail) -> &nacson_proto::EnvironmentId {
         WorkerMail::WorkerDone { child, .. }
         | WorkerMail::WorkerFailed { child, .. }
         | WorkerMail::DecisionGateRequested { child, .. } => &child.environment_id,
+    }
+}
+
+fn map_vcs_err(err: VcsError) -> RpcResponse {
+    match err {
+        VcsError::InvalidBranch(_)
+        | VcsError::InvalidPath(_)
+        | VcsError::InvalidRemote(_)
+        | VcsError::EmptyCommitMessage
+        | VcsError::EmptyPullRequestTitle
+        | VcsError::BinaryFile(_) => RpcResponse::Error(RpcError::InvalidRequest(err.to_string())),
+        VcsError::NotFound(_) => RpcResponse::Error(RpcError::NotFound(err.to_string())),
+        other => RpcResponse::Error(RpcError::Internal(other.to_string())),
     }
 }
 

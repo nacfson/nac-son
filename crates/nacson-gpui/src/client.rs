@@ -703,7 +703,11 @@ fn validate_command_env(env: &EnvironmentId, cmd: &RpcCommand) -> Result<(), Rpc
         | RpcCommand::SettleThread { thread_ref }
         | RpcCommand::GetDiffSnapshot { thread_ref }
         | RpcCommand::ExpandFilePatch { thread_ref, .. }
-        | RpcCommand::SwitchThreadDriver { thread_ref, .. } => &thread_ref.environment_id,
+        | RpcCommand::SwitchThreadDriver { thread_ref, .. }
+        | RpcCommand::StopThreadRun { thread_ref }
+        | RpcCommand::CommitWorktree { thread_ref, .. }
+        | RpcCommand::PushWorktree { thread_ref, .. }
+        | RpcCommand::OpenWorktreePr { thread_ref, .. } => &thread_ref.environment_id,
         RpcCommand::DeliverWorkerMail { mail } => match mail {
             WorkerMail::WorkerDone { child, .. }
             | WorkerMail::WorkerFailed { child, .. }

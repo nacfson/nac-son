@@ -466,6 +466,65 @@ fn dispatch_mock_cmd(
             rel_path,
             patch: String::new(),
         },
+        RpcCommand::StopThreadRun { thread_ref } => match guard.append_event(
+            &thread_ref.thread_id,
+            TimelineEventBody::ActiveRunChanged { run_id: None },
+            delta_tx,
+        ) {
+            Ok(seq) => RpcResponse::Ack { seq },
+            Err(err) => RpcResponse::Error(err),
+        },
+        RpcCommand::CommitWorktree {
+            thread_ref,
+            message,
+        } => {
+            if message.trim().is_empty() {
+                return RpcResponse::Error(RpcError::InvalidRequest(
+                    "commit message must not be empty".into(),
+                ));
+            }
+            if !guard.threads.contains_key(&thread_ref.thread_id) {
+                return RpcResponse::Error(RpcError::NotFound(thread_ref.thread_id.0));
+            }
+            RpcResponse::CommitCreated {
+                commit_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+            }
+        }
+        RpcCommand::PushWorktree { thread_ref, remote } => {
+            let Some(thread) = guard.threads.get(&thread_ref.thread_id) else {
+                return RpcResponse::Error(RpcError::NotFound(thread_ref.thread_id.0));
+            };
+            let ThreadKind::WorktreeAgent { branch, .. } = &thread.kind else {
+                return RpcResponse::Error(RpcError::InvalidRequest(format!(
+                    "thread {} is not a WorktreeAgent",
+                    thread_ref.thread_id
+                )));
+            };
+            RpcResponse::BranchPushed {
+                remote,
+                branch: branch.clone(),
+            }
+        }
+        RpcCommand::OpenWorktreePr {
+            thread_ref, title, ..
+        } => {
+            if title.trim().is_empty() {
+                return RpcResponse::Error(RpcError::InvalidRequest(
+                    "pull request title must not be empty".into(),
+                ));
+            }
+            let pr_url = format!("https://example.invalid/pr/{}", thread_ref.thread_id);
+            match guard.append_event(
+                &thread_ref.thread_id,
+                TimelineEventBody::PullRequestLinked {
+                    pr_url: pr_url.clone(),
+                },
+                delta_tx,
+            ) {
+                Ok(_) => RpcResponse::PullRequestOpened { pr_url },
+                Err(err) => RpcResponse::Error(err),
+            }
+        }
         RpcCommand::SubscribeDeltas { .. } => {
             RpcResponse::Error(RpcError::InvalidRequest("handled on stream path".into()))
         }
