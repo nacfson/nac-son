@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use nacson_proto::{
-    EnvironmentId, Etag, GlobalThreadRef, ProjectId, Provenance, RunId, SeqCursor, ShelfBucket,
-    ThreadId, ThreadKind, ThreadKindTag, ThreadSummary, TimelineEvent, TriggerSource, WorkerMail,
+    DriverKind, EnvironmentId, Etag, GlobalThreadRef, ProjectId, Provenance, RunId, SeqCursor,
+    ShelfBucket, ThreadId, ThreadKind, ThreadKindTag, ThreadSummary, TimelineEvent, TriggerSource,
+    WorkerMail,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -101,6 +102,10 @@ pub enum CoreCommand {
     },
     SettleThread {
         thread_id: ThreadId,
+    },
+    SwitchThreadDriver {
+        thread_id: ThreadId,
+        driver: DriverKind,
     },
 }
 
@@ -338,6 +343,9 @@ impl StateStore {
                 }
                 CoreCommand::SettleThread { thread_id } => {
                     commands::apply_settle_thread(&mut ctx, thread_id)?
+                }
+                CoreCommand::SwitchThreadDriver { thread_id, driver } => {
+                    commands::apply_switch_thread_driver(&mut ctx, thread_id, driver)?
                 }
             };
 

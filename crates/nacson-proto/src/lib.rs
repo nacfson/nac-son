@@ -205,4 +205,51 @@ mod tests {
         let resp_bytes = postcard::to_allocvec(&resp).unwrap();
         assert_eq!(postcard::from_bytes::<RpcResponse>(&resp_bytes).unwrap(), resp);
     }
+
+    #[test]
+    fn conditional_and_driver_switch_variants_roundtrip_and_classify_mutability() {
+        let thread_ref = GlobalThreadRef::new(EnvironmentId::local(), ThreadId::from("th-cond"));
+        let etag = Etag::from_hash_hex(&"c".repeat(64));
+
+        let get_cat = RpcCommand::GetCatalogConditional {
+            if_none_match: Some(etag.clone()),
+        };
+        assert!(!get_cat.is_mutating());
+
+        let get_hist = RpcCommand::GetHistoryPageConditional {
+            thread_ref: thread_ref.clone(),
+            before_seq: Some(SeqCursor(10)),
+            if_none_match: Some(etag.clone()),
+        };
+        assert!(!get_hist.is_mutating());
+
+        let switch = RpcCommand::SwitchThreadDriver {
+            thread_ref,
+            driver: DriverKind::CodexAppServer {
+                binary: "codex".into(),
+            },
+        };
+        assert!(switch.is_mutating());
+
+        for cmd in [get_cat, get_hist, switch] {
+            let encoded = postcard::to_allocvec(&cmd).unwrap();
+            assert_eq!(postcard::from_bytes::<RpcCommand>(&encoded).unwrap(), cmd);
+        }
+
+        let nm = RpcResponse::NotModified { etag };
+        let nm_bytes = postcard::to_allocvec(&nm).unwrap();
+        assert_eq!(postcard::from_bytes::<RpcResponse>(&nm_bytes).unwrap(), nm);
+
+        let body = TimelineEventBody::DriverSwitched {
+            driver: DriverKind::Acp {
+                binary: "opencode".into(),
+                args: vec!["acp".into()],
+            },
+        };
+        let body_bytes = postcard::to_allocvec(&body).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<TimelineEventBody>(&body_bytes).unwrap(),
+            body
+        );
+    }
 }

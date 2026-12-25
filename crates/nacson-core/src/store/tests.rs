@@ -1041,3 +1041,83 @@ fn apply_pre_commit_rebuild_failure_rolls_back_sqlite_and_leaves_memory_unchange
     assert_eq!(store.summaries()[0].last_seq, created_seq);
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn switch_thread_driver_updates_worktree_and_bot_and_rejects_group_room() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    let store = StateStore::open(&db_path, EnvironmentId::local()).unwrap();
+    let wt = ThreadId::from("wt-drv");
+    let bot = ThreadId::from("bot-drv");
+    let room = ThreadId::from("room-drv");
+
+    create_worktree(&store, dir.path(), &wt, "feat/drv", None);
+    store
+        .apply(CoreCommand::CreateThread {
+            thread_id: bot.clone(),
+            title: "bot".into(),
+            kind: ThreadKind::BotSession {
+                profile: "helper".into(),
+                driver: DriverKind::ClaudeStreamJson {
+                    binary: "claude".into(),
+                },
+                tokens_used: 0,
+                handoff_at_tokens: 1000,
+            },
+            provenance: None,
+            pinned: false,
+        })
+        .unwrap();
+    store
+        .apply(CoreCommand::CreateThread {
+            thread_id: room.clone(),
+            title: "room".into(),
+            kind: ThreadKind::BotGroupRoom {
+                participants: vec!["helper".into()],
+                lead_bot: "helper".into(),
+                max_bot_turns: 2,
+            },
+            provenance: None,
+            pinned: false,
+        })
+        .unwrap();
+
+    let next_driver = DriverKind::CodexAppServer {
+        binary: "codex".into(),
+    };
+    let wt_seq = store
+        .apply(CoreCommand::SwitchThreadDriver {
+            thread_id: wt.clone(),
+            driver: next_driver.clone(),
+        })
+        .unwrap();
+    let bot_seq = store
+        .apply(CoreCommand::SwitchThreadDriver {
+            thread_id: bot.clone(),
+            driver: next_driver.clone(),
+        })
+        .unwrap();
+    let room_err = store
+        .apply(CoreCommand::SwitchThreadDriver {
+            thread_id: room,
+            driver: next_driver.clone(),
+        })
+        .unwrap_err();
+    assert!(matches!(room_err, CoreError::InvalidState(_)));
+
+    let wt_events = store.try_load_events_after(SeqCursor(0), 20).unwrap();
+    assert!(wt_events.iter().any(|e| {
+        e.seq == wt_seq && e.body == TimelineEventBody::DriverSwitched { driver: next_driver.clone() }
+    }));
+    assert!(wt_events.iter().any(|e| {
+        e.seq == bot_seq && e.body == TimelineEventBody::DriverSwitched { driver: next_driver.clone() }
+    }));
+
+    drop(store);
+    let reopened = StateStore::open(&db_path, EnvironmentId::local()).unwrap();
+    let page_payload = reopened.history_page_snapshot(&wt, None).unwrap();
+    let page: TimelinePage = postcard::from_bytes(&page_payload.postcard_bytes).unwrap();
+    assert!(page.events.iter().any(|e| {
+        e.seq == wt_seq && e.body == TimelineEventBody::DriverSwitched { driver: next_driver.clone() }
+    }));
+}

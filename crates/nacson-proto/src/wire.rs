@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ids::{EnvironmentId, Etag, GlobalThreadRef, RunId, SeqCursor, ThreadId};
-use crate::thread::{Provenance, ShelfBucket, ThreadKind, ThreadSummary, TriggerSource, WorkerMail};
+use crate::thread::{
+    DriverKind, Provenance, ShelfBucket, ThreadKind, ThreadSummary, TriggerSource, WorkerMail,
+};
 
 pub const MAX_EVENTS_PER_PAGE: usize = 100;
 pub const MAX_INLINE_PATCH_BYTES: usize = 256 * 1024;
@@ -62,6 +64,9 @@ pub enum TimelineEventBody {
         snoozed: bool,
     },
     Settled,
+    DriverSwitched {
+        driver: DriverKind,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +161,18 @@ pub enum RpcCommand {
         thread_ref: GlobalThreadRef,
         rel_path: String,
     },
+    GetCatalogConditional {
+        if_none_match: Option<Etag>,
+    },
+    GetHistoryPageConditional {
+        thread_ref: GlobalThreadRef,
+        before_seq: Option<SeqCursor>,
+        if_none_match: Option<Etag>,
+    },
+    SwitchThreadDriver {
+        thread_ref: GlobalThreadRef,
+        driver: DriverKind,
+    },
 }
 
 impl RpcCommand {
@@ -163,7 +180,9 @@ impl RpcCommand {
         !matches!(
             self,
             Self::GetCatalog
+                | Self::GetCatalogConditional { .. }
                 | Self::GetHistoryPage { .. }
+                | Self::GetHistoryPageConditional { .. }
                 | Self::SubscribeDeltas { .. }
                 | Self::GetDiffSnapshot { .. }
                 | Self::ExpandFilePatch { .. }
@@ -192,4 +211,7 @@ pub enum RpcResponse {
         patch: String,
     },
     Error(RpcError),
+    NotModified {
+        etag: Etag,
+    },
 }

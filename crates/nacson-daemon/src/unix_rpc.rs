@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nacson_core::CoreCommand;
+use nacson_core::{CoreCommand, PayloadSelection};
 use nacson_proto::{
-    GlobalThreadRef, RpcCommand, RpcError, RpcResponse, SeqCursor, ThreadKind, TimelineEvent,
-    TimelinePage, WorkerMail,
+    Etag, GlobalThreadRef, RpcCommand, RpcError, RpcResponse, SeqCursor, ThreadKind,
+    TimelineEvent, TimelinePage, WorkerMail,
 };
 use nacson_vcs_pty::WorktreeManager;
 use serde::Serialize;
@@ -19,7 +19,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 
-use crate::{DaemonError, DaemonState};
+use crate::{DaemonError, DaemonState, HistoryLookup};
 
 pub const MAX_UNIX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
@@ -362,40 +362,42 @@ async fn dispatch_rpc(state: &DaemonState, cmd: RpcCommand) -> RpcResponse {
                 etag: snap.payload.etag.clone(),
             }
         }
+        RpcCommand::GetCatalogConditional { if_none_match } => {
+            let snap = state.merged_catalog_snapshot();
+            match snap
+                .payload
+                .select(if_none_match.as_ref().map(Etag::as_str), None, true)
+            {
+                PayloadSelection::NotModified { etag } => RpcResponse::NotModified { etag },
+                PayloadSelection::Hit { .. } => RpcResponse::Catalog {
+                    summaries: snap.summaries.clone(),
+                    etag: snap.payload.etag.clone(),
+                },
+            }
+        }
         RpcCommand::GetHistoryPage {
             thread_ref,
             before_seq,
-        } => {
-            if thread_ref.environment_id == state.env_id {
-                match state.store.history_page_snapshot(&thread_ref.thread_id, before_seq) {
-                    Ok(payload) => match postcard::from_bytes::<TimelinePage>(&payload.postcard_bytes)
-                    {
-                        Ok(page) => RpcResponse::HistoryPage(page),
-                        Err(err) => RpcResponse::Error(RpcError::Internal(err.to_string())),
-                    },
-                    Err(err) => map_core_err(err),
-                }
-            } else {
-                let env_id = thread_ref.environment_id.clone();
-                let resp = state
-                    .catalog
-                    .dispatch_command(
-                        &env_id,
-                        RpcCommand::GetHistoryPage {
-                            thread_ref,
-                            before_seq,
-                        },
-                    )
-                    .await;
-                match resp {
-                    Ok(RpcResponse::HistoryPage(page)) => {
-                        let _ = state.cache_remote_history_page(&page, before_seq);
-                        RpcResponse::HistoryPage(page)
-                    }
-                    Ok(other) => other,
-                    Err(err) => RpcResponse::Error(err),
-                }
-            }
+        } => dispatch_history_page(state, thread_ref, before_seq, None).await,
+        RpcCommand::GetHistoryPageConditional {
+            thread_ref,
+            before_seq,
+            if_none_match,
+        } => dispatch_history_page(state, thread_ref, before_seq, if_none_match).await,
+        RpcCommand::SwitchThreadDriver { thread_ref, driver } => {
+            dispatch_local_or_remote(
+                state,
+                &thread_ref,
+                CoreCommand::SwitchThreadDriver {
+                    thread_id: thread_ref.thread_id.clone(),
+                    driver: driver.clone(),
+                },
+                RpcCommand::SwitchThreadDriver {
+                    thread_ref: thread_ref.clone(),
+                    driver,
+                },
+            )
+            .await
         }
         RpcCommand::SubscribeDeltas { .. } => {
             RpcResponse::Error(RpcError::InvalidRequest("handled on stream path".into()))
@@ -596,6 +598,64 @@ async fn dispatch_rpc(state: &DaemonState, cmd: RpcCommand) -> RpcResponse {
                 Ok(Err(err)) => RpcResponse::Error(RpcError::Internal(err.to_string())),
                 Err(err) => RpcResponse::Error(RpcError::Internal(err.to_string())),
             }
+        }
+    }
+}
+
+async fn dispatch_history_page(
+    state: &DaemonState,
+    thread_ref: GlobalThreadRef,
+    before_seq: Option<SeqCursor>,
+    if_none_match: Option<Etag>,
+) -> RpcResponse {
+    if thread_ref.environment_id == state.env_id {
+        match state.history_payload(
+            &thread_ref.thread_id,
+            Some(&thread_ref.environment_id),
+            before_seq,
+        ) {
+            Ok(HistoryLookup::Found(payload)) => {
+                match payload.select(if_none_match.as_ref().map(Etag::as_str), None, true) {
+                    PayloadSelection::NotModified { etag } => RpcResponse::NotModified { etag },
+                    PayloadSelection::Hit { .. } => {
+                        match postcard::from_bytes::<TimelinePage>(&payload.postcard_bytes) {
+                            Ok(page) => RpcResponse::HistoryPage(page),
+                            Err(err) => RpcResponse::Error(RpcError::Internal(err.to_string())),
+                        }
+                    }
+                }
+            }
+            Ok(HistoryLookup::NotFound) => {
+                RpcResponse::Error(RpcError::NotFound(thread_ref.thread_id.0))
+            }
+            Ok(HistoryLookup::Ambiguous(envs)) => RpcResponse::Error(RpcError::InvalidRequest(
+                format!(
+                    "ambiguous thread id: {}; environments: {envs:?}",
+                    thread_ref.thread_id
+                ),
+            )),
+            Err(err) => map_core_err(err),
+        }
+    } else {
+        let env_id = thread_ref.environment_id.clone();
+        let cmd = match if_none_match {
+            Some(etag) => RpcCommand::GetHistoryPageConditional {
+                thread_ref,
+                before_seq,
+                if_none_match: Some(etag),
+            },
+            None => RpcCommand::GetHistoryPage {
+                thread_ref,
+                before_seq,
+            },
+        };
+        match state.catalog.dispatch_command(&env_id, cmd).await {
+            Ok(RpcResponse::HistoryPage(page)) => {
+                let _ = state.cache_remote_history_page(&page, before_seq);
+                RpcResponse::HistoryPage(page)
+            }
+            Ok(other) => other,
+            Err(err) => RpcResponse::Error(err),
         }
     }
 }

@@ -3069,6 +3069,12 @@ name = "nacson-gpui"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "nacson-daemon",
+ "nacson-proto",
+ "postcard",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
 ]
 
 [[package]]

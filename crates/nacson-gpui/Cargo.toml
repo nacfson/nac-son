@@ -6,3 +6,11 @@ license.workspace = true
 
 [dependencies]
 gpui.workspace = true
+nacson-proto = { path = "../nacson-proto" }
+postcard.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+nacson-daemon = { path = "../nacson-daemon" }
+tempfile.workspace = true

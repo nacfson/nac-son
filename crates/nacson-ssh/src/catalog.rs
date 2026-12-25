@@ -119,6 +119,80 @@ fn map_transport_err(env_id: &EnvironmentId, err: SshError) -> RpcError {
     }
 }
 
+impl LoopbackHttpTransport {
+    async fn send_catalog(
+        &self,
+        env_id: &EnvironmentId,
+        if_none_match: Option<&Etag>,
+    ) -> Result<RpcResponse, RpcError> {
+        let resp = self
+            .fetch_catalog(if_none_match.map(Etag::as_str))
+            .await
+            .map_err(|err| map_transport_err(env_id, err))?;
+        if resp.status == 304 {
+            let etag = resp
+                .etag
+                .or_else(|| if_none_match.cloned())
+                .ok_or_else(|| {
+                    RpcError::Transport("catalog fetch returned HTTP 304 without ETag".into())
+                })?;
+            return Ok(RpcResponse::NotModified { etag });
+        }
+        if resp.status != 200 {
+            return Err(RpcError::Transport(format!(
+                "catalog fetch returned HTTP {}",
+                resp.status
+            )));
+        }
+        let summaries: Vec<ThreadSummary> =
+            if let Ok(parsed) = serde_json::from_slice::<RpcResponse>(&resp.body) {
+                return Ok(parsed);
+            } else {
+                serde_json::from_slice(&resp.body)
+                    .map_err(|err| RpcError::Transport(err.to_string()))?
+            };
+        let etag = resp
+            .etag
+            .unwrap_or_else(|| PeerLinkRegistry::linked_snapshot_hash(&summaries));
+        Ok(RpcResponse::Catalog { summaries, etag })
+    }
+
+    async fn send_history_page(
+        &self,
+        env_id: &EnvironmentId,
+        thread_ref: GlobalThreadRef,
+        before_seq: Option<SeqCursor>,
+        if_none_match: Option<&Etag>,
+    ) -> Result<RpcResponse, RpcError> {
+        let resp = self
+            .fetch_history(
+                thread_ref.thread_id.as_str(),
+                before_seq,
+                if_none_match.map(Etag::as_str),
+            )
+            .await
+            .map_err(|err| map_transport_err(env_id, err))?;
+        if resp.status == 304 {
+            let etag = resp
+                .etag
+                .or_else(|| if_none_match.cloned())
+                .ok_or_else(|| {
+                    RpcError::Transport("history fetch returned HTTP 304 without ETag".into())
+                })?;
+            return Ok(RpcResponse::NotModified { etag });
+        }
+        if resp.status != 200 {
+            return Err(RpcError::Transport(format!(
+                "history fetch returned HTTP {}",
+                resp.status
+            )));
+        }
+        let page: TimelinePage = serde_json::from_slice(&resp.body)
+            .map_err(|err| RpcError::Transport(err.to_string()))?;
+        Ok(RpcResponse::HistoryPage(page))
+    }
+}
+
 #[async_trait]
 impl RemoteTransport for LoopbackHttpTransport {
     async fn send(
@@ -127,46 +201,24 @@ impl RemoteTransport for LoopbackHttpTransport {
         cmd: RpcCommand,
     ) -> Result<RpcResponse, RpcError> {
         match cmd {
-            RpcCommand::GetCatalog => {
-                let resp = self
-                    .fetch_catalog(None)
-                    .await
-                    .map_err(|err| map_transport_err(env_id, err))?;
-                if resp.status != 200 {
-                    return Err(RpcError::Transport(format!(
-                        "catalog fetch returned HTTP {}",
-                        resp.status
-                    )));
-                }
-                let summaries: Vec<ThreadSummary> =
-                    if let Ok(parsed) = serde_json::from_slice::<RpcResponse>(&resp.body) {
-                        return Ok(parsed);
-                    } else {
-                        serde_json::from_slice(&resp.body)
-                            .map_err(|err| RpcError::Transport(err.to_string()))?
-                    };
-                let etag = resp
-                    .etag
-                    .unwrap_or_else(|| PeerLinkRegistry::linked_snapshot_hash(&summaries));
-                Ok(RpcResponse::Catalog { summaries, etag })
+            RpcCommand::GetCatalog => self.send_catalog(env_id, None).await,
+            RpcCommand::GetCatalogConditional { if_none_match } => {
+                self.send_catalog(env_id, if_none_match.as_ref()).await
             }
             RpcCommand::GetHistoryPage {
                 thread_ref,
                 before_seq,
             } => {
-                let resp = self
-                    .fetch_history(thread_ref.thread_id.as_str(), before_seq, None)
+                self.send_history_page(env_id, thread_ref, before_seq, None)
                     .await
-                    .map_err(|err| map_transport_err(env_id, err))?;
-                if resp.status != 200 {
-                    return Err(RpcError::Transport(format!(
-                        "history fetch returned HTTP {}",
-                        resp.status
-                    )));
-                }
-                let page: TimelinePage = serde_json::from_slice(&resp.body)
-                    .map_err(|err| RpcError::Transport(err.to_string()))?;
-                Ok(RpcResponse::HistoryPage(page))
+            }
+            RpcCommand::GetHistoryPageConditional {
+                thread_ref,
+                before_seq,
+                if_none_match,
+            } => {
+                self.send_history_page(env_id, thread_ref, before_seq, if_none_match.as_ref())
+                    .await
             }
             _ => Err(RpcError::Transport(
                 "command requires a full RPC transport beyond loopback HTTP reads".into(),
@@ -526,6 +578,15 @@ impl EnvironmentCatalog {
                     let etag = PeerLinkRegistry::linked_snapshot_hash(&summaries);
                     Ok(RpcResponse::Catalog { summaries, etag })
                 }
+                RpcCommand::GetCatalogConditional { if_none_match } => {
+                    let summaries = self.cached_summaries(env_id);
+                    let etag = PeerLinkRegistry::linked_snapshot_hash(&summaries);
+                    if if_none_match.as_ref() == Some(&etag) {
+                        Ok(RpcResponse::NotModified { etag })
+                    } else {
+                        Ok(RpcResponse::Catalog { summaries, etag })
+                    }
+                }
                 RpcCommand::GetHistoryPage {
                     thread_ref,
                     before_seq,
@@ -535,6 +596,21 @@ impl EnvironmentCatalog {
                     .ok_or_else(|| RpcError::EnvironmentOffline {
                         environment_id: env_id.clone(),
                     }),
+                RpcCommand::GetHistoryPageConditional {
+                    thread_ref,
+                    before_seq,
+                    if_none_match,
+                } => match self.cached_history_page(&thread_ref, before_seq) {
+                    Some(page) if if_none_match.as_ref() == Some(&page.history_etag) => {
+                        Ok(RpcResponse::NotModified {
+                            etag: page.history_etag,
+                        })
+                    }
+                    Some(page) => Ok(RpcResponse::HistoryPage(page)),
+                    None => Err(RpcError::EnvironmentOffline {
+                        environment_id: env_id.clone(),
+                    }),
+                },
                 RpcCommand::SubscribeDeltas { .. }
                 | RpcCommand::GetDiffSnapshot { .. }
                 | RpcCommand::ExpandFilePatch { .. } => Err(RpcError::EnvironmentOffline {
@@ -550,11 +626,19 @@ impl EnvironmentCatalog {
             )));
         };
 
-        let is_get_catalog = matches!(&cmd, RpcCommand::GetCatalog);
+        let is_get_catalog = matches!(
+            &cmd,
+            RpcCommand::GetCatalog | RpcCommand::GetCatalogConditional { .. }
+        );
         let requested_history = match &cmd {
             RpcCommand::GetHistoryPage {
                 thread_ref,
                 before_seq,
+            }
+            | RpcCommand::GetHistoryPageConditional {
+                thread_ref,
+                before_seq,
+                ..
             } => Some((thread_ref.clone(), *before_seq)),
             _ => None,
         };
@@ -1570,5 +1654,116 @@ mod tests {
         );
         assert!(cat.cached_history_page(&requested_ref, None).is_none());
         assert!(cat.cached_history_page(&wrong_ref, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn conditional_catalog_and_history_return_not_modified_offline_and_on_http_304() {
+        let zot = EnvironmentId::from("zotDebian");
+        let summary = sample_summary(&zot);
+        let cat_etag = PeerLinkRegistry::linked_snapshot_hash(std::slice::from_ref(&summary));
+        let t_ref = GlobalThreadRef::new(zot.clone(), ThreadId::from("th-1"));
+        let page = TimelinePage {
+            thread_ref: t_ref.clone(),
+            events: Vec::new(),
+            next_before_seq: None,
+            history_etag: Etag::from_hash_hex(&"c".repeat(64)),
+        };
+
+        let cat = EnvironmentCatalog::new_for_test();
+        cat.seed_cached_summaries(zot.clone(), vec![summary]);
+        cat.cache_history_page(page.clone(), None);
+        cat.set_tunnel_online(&zot, false);
+
+        assert_eq!(
+            cat.dispatch_command(
+                &zot,
+                RpcCommand::GetCatalogConditional {
+                    if_none_match: Some(cat_etag.clone()),
+                },
+            )
+            .await
+            .unwrap(),
+            RpcResponse::NotModified {
+                etag: cat_etag.clone(),
+            }
+        );
+        assert_eq!(
+            cat.dispatch_command(
+                &zot,
+                RpcCommand::GetHistoryPageConditional {
+                    thread_ref: t_ref.clone(),
+                    before_seq: None,
+                    if_none_match: Some(page.history_etag.clone()),
+                },
+            )
+            .await
+            .unwrap(),
+            RpcResponse::NotModified {
+                etag: page.history_etag.clone(),
+            }
+        );
+        let offline_switch = cat
+            .dispatch_command(
+                &zot,
+                RpcCommand::SwitchThreadDriver {
+                    thread_ref: t_ref.clone(),
+                    driver: DriverKind::CodexAppServer {
+                        binary: "codex".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            offline_switch,
+            RpcError::EnvironmentOffline {
+                environment_id: zot.clone(),
+            }
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_cat_etag = cat_etag.clone();
+        let server_hist_etag = page.history_etag.clone();
+        let server = tokio::spawn(async move {
+            for etag in [server_cat_etag, server_hist_etag] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf).await.unwrap();
+                let resp = format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n\r\n");
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let transport = LoopbackHttpTransport::new(port);
+        assert_eq!(
+            transport
+                .send(
+                    &zot,
+                    RpcCommand::GetCatalogConditional {
+                        if_none_match: Some(cat_etag.clone()),
+                    },
+                )
+                .await
+                .unwrap(),
+            RpcResponse::NotModified { etag: cat_etag }
+        );
+        assert_eq!(
+            transport
+                .send(
+                    &zot,
+                    RpcCommand::GetHistoryPageConditional {
+                        thread_ref: t_ref,
+                        before_seq: None,
+                        if_none_match: Some(page.history_etag.clone()),
+                    },
+                )
+                .await
+                .unwrap(),
+            RpcResponse::NotModified {
+                etag: page.history_etag,
+            }
+        );
+        server.await.unwrap();
     }
 }

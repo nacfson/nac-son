@@ -572,6 +572,37 @@ pub(super) fn apply_settle_thread(
     Ok(settled_seq)
 }
 
+pub(super) fn apply_switch_thread_driver(
+    ctx: &mut ApplyCtx<'_>,
+    thread_id: ThreadId,
+    driver: DriverKind,
+) -> Result<SeqCursor, CoreError> {
+    let mut rec = get_thread_cloned(ctx.threads, &thread_id)?;
+    let prev_bucket = rec.bucket();
+    match &mut rec.kind {
+        ThreadKind::WorktreeAgent {
+            driver: stored_driver,
+            ..
+        }
+        | ThreadKind::BotSession {
+            driver: stored_driver,
+            ..
+        } => {
+            *stored_driver = driver.clone();
+        }
+        ThreadKind::BotGroupRoom { .. } => {
+            return Err(CoreError::InvalidState(format!(
+                "thread {thread_id} is a BotGroupRoom and has no driver"
+            )));
+        }
+    }
+    ctx.emit_and_finalize(
+        rec,
+        prev_bucket,
+        TimelineEventBody::DriverSwitched { driver },
+    )
+}
+
 fn get_thread_cloned(
     threads: &HashMap<ThreadId, ThreadRecord>,
     thread_id: &ThreadId,
