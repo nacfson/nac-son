@@ -1,0 +1,7 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: nac-son
+Source: https://github.com/nacfson/nac-son
+
+Files: *
+Copyright: 2026 nacfson
+License: MIT or Apache-2.0

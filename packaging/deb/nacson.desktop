@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=nac-son
+GenericName=Agentic Development Environment
+Comment=Standalone Rust and GPUI multi-server agentic development environment
+Exec=/usr/bin/nacson
+Icon=nacson
+Terminal=false
+Categories=Development;IDE;
+Keywords=agent;rust;gpui;git;ssh;hermes;
+StartupNotify=true
+StartupWMClass=nac-son

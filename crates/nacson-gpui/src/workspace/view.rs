@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,7 +24,7 @@ use super::actions::{
     RequestGeneration, apply_action_outcome, apply_hunk_stage_failure,
     delta_affects_catalog_summary, dispatch_create_worktree, dispatch_expand_patch,
     dispatch_refresh_diff, dispatch_stage_hunk, dispatch_timeline_action, render_notice_strip,
-    spawn_on_tokio,
+    resolve_default_worktree_target, spawn_on_tokio,
 };
 use super::chrome::{render_palette_overlay, render_top_bar};
 use super::palette::{CommandPaletteItem, PaletteAction, default_palette_items, filter_palette};
@@ -576,7 +575,7 @@ impl WorkspaceView {
                 let millis = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis());
-                let (thread_id, branch, worktree_path) = loop {
+                let (thread_id, branch, project_id, worktree_path) = loop {
                     self.next_worktree_seq = self.next_worktree_seq.wrapping_add(1);
                     let slug = format!("wt-{millis}-{}", self.next_worktree_seq);
                     let candidate = ThreadId::from(slug.as_str());
@@ -585,11 +584,8 @@ impl WorkspaceView {
                         .iter()
                         .any(|s| s.thread_ref.environment_id == EnvironmentId::local() && s.thread_ref.thread_id == candidate)
                     {
-                        break (
-                            candidate,
-                            format!("feat/{slug}"),
-                            PathBuf::from(format!("/tmp/nacson-{slug}")),
-                        );
+                        let (project_id, worktree_path) = resolve_default_worktree_target(&slug);
+                        break (candidate, format!("feat/{slug}"), project_id, worktree_path);
                     }
                 };
                 let rx = dispatch_create_worktree(
@@ -597,6 +593,7 @@ impl WorkspaceView {
                     Arc::clone(self.registry.client()),
                     thread_id,
                     branch,
+                    project_id,
                     worktree_path,
                 );
                 cx.spawn(async move |this, cx| {

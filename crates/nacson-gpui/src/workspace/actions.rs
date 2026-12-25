@@ -202,11 +202,29 @@ pub(super) fn apply_hunk_stage_failure(
     ui_notice
 }
 
+pub(super) fn resolve_default_worktree_target(slug: &str) -> (ProjectId, std::path::PathBuf) {
+    if let Ok(cwd) = std::env::current_dir()
+        && cwd.is_dir()
+    {
+        let name = cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or("nac-son");
+        return (ProjectId::from(name), cwd);
+    }
+    (
+        ProjectId::from("nac-son"),
+        std::path::PathBuf::from(format!("/tmp/nacson-{slug}")),
+    )
+}
+
 pub(super) fn dispatch_create_worktree(
     rt: &Handle,
     client: Arc<LocalDaemonClient>,
     thread_id: ThreadId,
     branch: String,
+    project_id: ProjectId,
     worktree_path: std::path::PathBuf,
 ) -> oneshot::Receiver<Result<GlobalThreadRef, UiNotice>> {
     spawn_on_tokio(rt, async move {
@@ -215,7 +233,7 @@ pub(super) fn dispatch_create_worktree(
             thread_id: thread_id.clone(),
             title: branch.clone(),
             kind: ThreadKind::WorktreeAgent {
-                project_id: ProjectId::from("nac-son"),
+                project_id,
                 branch,
                 worktree_path,
                 driver: default_driver(),
