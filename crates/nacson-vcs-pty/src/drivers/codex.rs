@@ -1,0 +1,304 @@
+use std::path::Path;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::sync::mpsc;
+
+use super::framing::{
+    LineDecoder, json_rpc_error_message, json_rpc_id_matches, json_rpc_id_to_string,
+    write_json_line,
+};
+use super::{DriverError, DriverEvent, READ_CHUNK_BYTES, emit_events};
+
+const INIT_ID: u64 = 1;
+const THREAD_START_ID: u64 = 2;
+const TURN_START_ID: u64 = 3;
+
+#[derive(Default)]
+pub struct CodexStreamParser {
+    last_tokens_used: Option<u64>,
+}
+
+impl CodexStreamParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn parse_line(&mut self, line: &str) -> Result<Vec<DriverEvent>, DriverError> {
+        let value: Value = serde_json::from_str(line)?;
+        let mut events = Vec::new();
+
+        if let Some(method) = value.get("method").and_then(Value::as_str) {
+            let params = value.get("params");
+            match method {
+                "item/agentMessage/delta" => {
+                    if let Some(delta) = params
+                        .and_then(|p| p.get("delta"))
+                        .and_then(Value::as_str)
+                    {
+                        events.push(DriverEvent::TextDelta(delta.to_owned()));
+                    }
+                }
+                "thread/tokenUsage/updated" => {
+                    if let Some(total) = params.and_then(extract_codex_tokens) {
+                        self.last_tokens_used = Some(total);
+                    }
+                }
+                "item/commandExecution/requestApproval" | "execCommandApproval" => {
+                    let call_id = params
+                        .and_then(|p| p.get("approvalId").or_else(|| p.get("itemId")).or_else(|| p.get("callId")))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| json_rpc_id_to_string(value.get("id")));
+                    let command_or_tool = extract_codex_command(params);
+                    events.push(DriverEvent::ToolCallRequested {
+                        call_id,
+                        command_or_tool,
+                        requires_gate: true,
+                    });
+                }
+                "item/fileChange/requestApproval" | "applyPatchApproval" => {
+                    let call_id = params
+                        .and_then(|p| p.get("itemId").or_else(|| p.get("callId")))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| json_rpc_id_to_string(value.get("id")));
+                    let command_or_tool = params
+                        .and_then(|p| p.get("reason").or_else(|| p.get("grantRoot")))
+                        .and_then(Value::as_str)
+                        .unwrap_or("fileChange")
+                        .to_owned();
+                    events.push(DriverEvent::ToolCallRequested {
+                        call_id,
+                        command_or_tool,
+                        requires_gate: true,
+                    });
+                }
+                "item/permissions/requestApproval" => {
+                    let call_id = params
+                        .and_then(|p| p.get("itemId"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| json_rpc_id_to_string(value.get("id")));
+                    let command_or_tool = params
+                        .and_then(|p| p.get("reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("permissions")
+                        .to_owned();
+                    events.push(DriverEvent::ToolCallRequested {
+                        call_id,
+                        command_or_tool,
+                        requires_gate: true,
+                    });
+                }
+                "turn/completed" => {
+                    let status = params
+                        .and_then(|p| p.pointer("/turn/status"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("completed");
+                    match status {
+                        "failed" | "interrupted" => {
+                            let msg = params
+                                .and_then(|p| p.pointer("/turn/error/message"))
+                                .and_then(Value::as_str)
+                                .unwrap_or(status)
+                                .to_owned();
+                            events.push(DriverEvent::TurnFailed(msg));
+                        }
+                        _ => {
+                            let tokens_used = self
+                                .last_tokens_used
+                                .or_else(|| params.and_then(extract_codex_tokens));
+                            events.push(DriverEvent::TurnCompleted { tokens_used });
+                        }
+                    }
+                }
+                "error"
+                    if params
+                        .and_then(|p| p.get("willRetry"))
+                        .and_then(Value::as_bool)
+                        != Some(true) =>
+                {
+                    let msg = params
+                        .and_then(|p| {
+                            p.pointer("/error/message")
+                                .or_else(|| p.get("message"))
+                        })
+                        .and_then(Value::as_str)
+                        .unwrap_or("codex turn failed")
+                        .to_owned();
+                    events.push(DriverEvent::TurnFailed(msg));
+                }
+                _ => {}
+            }
+            return Ok(events);
+        }
+
+        if let Some(error) = value.get("error") {
+            events.push(DriverEvent::TurnFailed(json_rpc_error_message(error)));
+        }
+
+        Ok(events)
+    }
+}
+
+fn extract_codex_tokens(params: &Value) -> Option<u64> {
+    params
+        .pointer("/tokenUsage/total/totalTokens")
+        .or_else(|| params.pointer("/tokenUsage/last/totalTokens"))
+        .or_else(|| params.pointer("/usage/totalTokens"))
+        .and_then(Value::as_u64)
+}
+
+fn extract_codex_command(params: Option<&Value>) -> String {
+    match params.and_then(|p| p.get("command")) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => "commandExecution".to_owned(),
+    }
+}
+
+fn approval_denial_reply(method: &str, req_id: &Value) -> Option<Value> {
+    match method {
+        "item/commandExecution/requestApproval"
+        | "item/fileChange/requestApproval"
+        | "execCommandApproval"
+        | "applyPatchApproval" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "decision": "decline" }
+        })),
+        "item/permissions/requestApproval" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "permissions": {}, "scope": "turn" }
+        })),
+        _ => None,
+    }
+}
+
+pub async fn run_codex_turn<R, W>(
+    mut stdout: R,
+    mut stdin: W,
+    cwd: &Path,
+    prompt: &str,
+    events_tx: mpsc::Sender<DriverEvent>,
+) -> Result<(), DriverError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": INIT_ID,
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "nacsond",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    });
+    write_json_line(&mut stdin, &init_req).await?;
+
+    let mut decoder = LineDecoder::default();
+    let mut parser = CodexStreamParser::new();
+    let mut buf = [0u8; READ_CHUNK_BYTES];
+    let mut stage = CodexStage::WaitInit;
+
+    loop {
+        let n = stdout.read(&mut buf).await?;
+        let lines = if n == 0 {
+            decoder.finish()?.into_iter().collect::<Vec<_>>()
+        } else {
+            decoder.push(&buf[..n])?
+        };
+
+        for line in lines {
+            let value: Value = serde_json::from_str(&line)?;
+            match stage {
+                CodexStage::WaitInit => {
+                    if let Some(error) = value.get("error") {
+                        let msg = json_rpc_error_message(error);
+                        let _ = events_tx.send(DriverEvent::TurnFailed(msg.clone())).await;
+                        return Err(DriverError::Protocol(msg));
+                    }
+                    if json_rpc_id_matches(value.get("id"), INIT_ID) {
+                        write_json_line(&mut stdin, &json!({ "jsonrpc": "2.0", "method": "initialized" })).await?;
+                        let thread_req = json!({
+                            "jsonrpc": "2.0",
+                            "id": THREAD_START_ID,
+                            "method": "thread/start",
+                            "params": { "cwd": cwd.to_string_lossy() }
+                        });
+                        write_json_line(&mut stdin, &thread_req).await?;
+                        stage = CodexStage::WaitThread;
+                    }
+                }
+                CodexStage::WaitThread => {
+                    if let Some(error) = value.get("error") {
+                        let msg = json_rpc_error_message(error);
+                        let _ = events_tx.send(DriverEvent::TurnFailed(msg.clone())).await;
+                        return Err(DriverError::Protocol(msg));
+                    }
+                    if json_rpc_id_matches(value.get("id"), THREAD_START_ID) {
+                        let thread_id = value
+                            .pointer("/result/thread/id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                DriverError::Protocol("codex thread/start missing thread.id".to_owned())
+                            })?;
+                        let turn_req = json!({
+                            "jsonrpc": "2.0",
+                            "id": TURN_START_ID,
+                            "method": "turn/start",
+                            "params": {
+                                "threadId": thread_id,
+                                "input": [{ "type": "text", "text": prompt }]
+                            }
+                        });
+                        write_json_line(&mut stdin, &turn_req).await?;
+                        stage = CodexStage::Streaming;
+                    }
+                }
+                CodexStage::Streaming => {
+                    let events = parser.parse_line(&line)?;
+                    let terminal = events.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            DriverEvent::TurnCompleted { .. } | DriverEvent::TurnFailed(_)
+                        )
+                    });
+                    emit_events(&events_tx, events).await?;
+
+                    if let (Some(method), Some(req_id)) =
+                        (value.get("method").and_then(Value::as_str), value.get("id"))
+                        && let Some(reply) = approval_denial_reply(method, req_id)
+                    {
+                        write_json_line(&mut stdin, &reply).await?;
+                    }
+
+                    if terminal {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        if n == 0 {
+            return Err(DriverError::Protocol(
+                "codex app-server stream ended before turn/completed".to_owned(),
+            ));
+        }
+    }
+}
+
+enum CodexStage {
+    WaitInit,
+    WaitThread,
+    Streaming,
+}

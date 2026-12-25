@@ -1,0 +1,9 @@
+{"jsonrpc":"2.0","id":1,"result":{"userAgent":"codex-cli/0.169.0"}}
+{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"},"cwd":"/tmp/ws","model":"o4-mini","modelProvider":"openai","approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"workspaceWrite"}}}
+{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1","items":[],"status":"inProgress"}}}
+{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"item-1","delta":"Codex 🧪 한글 테스트 "}}
+{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"item-1","delta":"ctrl:\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u0009\u000a\u000b\u000c\u000d\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f \"quote\" \\slash"}}
+{"jsonrpc":"2.0","id":90,"method":"item/commandExecution/requestApproval","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"item-cmd-1","approvalId":"appr-1","command":"rm -rf target","startedAtMs":1700000000000}}
+{"jsonrpc":"2.0","id":91,"method":"item/fileChange/requestApproval","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"item-fc-1","reason":"Write src/main.rs","startedAtMs":1700000000001}}
+{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"thr-1","turnId":"turn-1","tokenUsage":{"total":{"inputTokens":300,"cachedInputTokens":50,"cacheWriteInputTokens":0,"outputTokens":110,"reasoningOutputTokens":20,"totalTokens":410},"last":{"inputTokens":300,"cachedInputTokens":50,"cacheWriteInputTokens":0,"outputTokens":110,"reasoningOutputTokens":20,"totalTokens":410},"modelContextWindow":200000}}}
+{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","items":[],"status":"completed"}}}

@@ -1,0 +1,6 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"mock-acp","version":"0.1.0"}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-0001"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello 🚀 한글 테스트 "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-0001","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ctrl:\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u0009\u000a\u000b\u000c\u000d\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f \"quote\" \\slash"}}}}
+{"jsonrpc":"2.0","method":"session/request_permission","id":"perm-1","params":{"sessionId":"sess-0001","toolCall":{"toolCallId":"call-acp-1","title":"Run git push","kind":"execute","rawInput":{"command":"git push origin main"}},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow"},{"optionId":"reject","kind":"reject_once","name":"Reject"}]}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":45,"totalTokens":165}}}

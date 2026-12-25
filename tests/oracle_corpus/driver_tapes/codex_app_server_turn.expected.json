@@ -1,0 +1,27 @@
+[
+  {
+    "TextDelta": "Codex 🧪 한글 테스트 "
+  },
+  {
+    "TextDelta": "ctrl:\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u0009\u000a\u000b\u000c\u000d\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f \"quote\" \\slash"
+  },
+  {
+    "ToolCallRequested": {
+      "call_id": "appr-1",
+      "command_or_tool": "rm -rf target",
+      "requires_gate": true
+    }
+  },
+  {
+    "ToolCallRequested": {
+      "call_id": "item-fc-1",
+      "command_or_tool": "Write src/main.rs",
+      "requires_gate": true
+    }
+  },
+  {
+    "TurnCompleted": {
+      "tokens_used": 410
+    }
+  }
+]
