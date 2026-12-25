@@ -137,8 +137,9 @@ fn build_fingerprint(
     let bucket = diff_bucket(first_diff_byte_offset);
     let mut hasher = blake3::Hasher::new();
     for part in [stage, pointer, expected_type, actual_type, bucket] {
-        hasher.update(part.as_bytes());
-        hasher.update(&[0]);
+        let bytes = part.as_bytes();
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
     }
     DiffFingerprint {
         stage: stage.to_owned(),
@@ -190,4 +191,16 @@ fn diff_bucket(offset: usize) -> &'static str {
 
 fn escape_json_pointer(segment: &str) -> String {
     segment.replace('~', "~0").replace('/', "~1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_fingerprint;
+
+    #[test]
+    fn cluster_hash_length_prefixes_parts_with_embedded_nul() {
+        let first = build_fingerprint("a\0b", "/c", "string", "string", 1, 1, 0);
+        let second = build_fingerprint("a", "b\0/c", "string", "string", 1, 1, 0);
+        assert_ne!(first.cluster_hash, second.cluster_hash);
+    }
 }

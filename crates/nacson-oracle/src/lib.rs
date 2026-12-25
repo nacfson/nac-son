@@ -129,6 +129,54 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn manifest_rejects_ancestor_directory_symlink() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_vec = outside.path().join("vec.json");
+        fs::write(&outside_vec, "{\"outside\":true}\n").unwrap();
+        let digest = blake3_file_hex(&outside_vec).unwrap();
+
+        let corpus_dir = root.path().join("tests/oracle_corpus");
+        fs::create_dir_all(&corpus_dir).unwrap();
+        std::os::unix::fs::symlink(outside.path(), corpus_dir.join("sub")).unwrap();
+
+        let manifest = root
+            .path()
+            .join("docs/superpowers/verification/oracle-manifest.blake3");
+        let target = "tests/oracle_corpus/sub/vec.json";
+        assert!(matches!(
+            seal_oracle_manifest(&manifest, root.path(), &[target]),
+            Err(ManifestError::UnsafePath { .. })
+        ));
+
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::write(&manifest, format!("{digest}  {target}\n")).unwrap();
+        assert!(matches!(
+            verify_oracle_manifest(&manifest, root.path()),
+            Err(ManifestError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            seal_oracle_manifest(&manifest, root.path(), &[target]),
+            Err(ManifestError::UnsafePath { .. })
+        ));
+    }
+
+    #[test]
+    fn cluster_hash_separates_nul_containing_stage_and_pointer() {
+        let oracle_a = serde_json::json!({"c": "alpha"});
+        let cand_a = serde_json::json!({"c": "omega"});
+        let oracle_b = serde_json::json!({"b\0": {"c": "alpha"}});
+        let cand_b = serde_json::json!({"b\0": {"c": "omega"}});
+
+        let diff_a = fingerprint_structural_diff("a\0/b", &oracle_a, &cand_a);
+        let diff_b = fingerprint_structural_diff("a", &oracle_b, &cand_b);
+        assert_eq!(diff_a.len(), 1);
+        assert_eq!(diff_b.len(), 1);
+        assert_ne!(diff_a[0].cluster_hash, diff_b[0].cluster_hash);
+    }
+
     #[test]
     fn self_test_tamper_gate_passes() {
         self_test_tamper_gate().unwrap();

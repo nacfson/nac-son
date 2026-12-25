@@ -80,20 +80,9 @@ pub fn seal_oracle_manifest(
 
     let mut discovered = BTreeSet::new();
     for target in targets {
-        validate_relative_path(target)?;
-        let full = root.join(target);
-        let meta = match fs::symlink_metadata(&full) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(ManifestError::Io { path: full, source });
-            }
+        let Some((full, meta)) = symlink_metadata_no_follow_ancestors(root, target)? else {
+            continue;
         };
-        if meta.file_type().is_symlink() {
-            return Err(ManifestError::UnsafePath {
-                path: (*target).to_owned(),
-            });
-        }
         if meta.is_file() {
             discovered.insert((*target).to_owned());
         } else if meta.is_dir() {
@@ -251,20 +240,12 @@ fn parse_manifest(content: &str) -> Result<BTreeMap<String, String>, ManifestErr
 
 fn verify_entries(entries: &BTreeMap<String, String>, root: &Path) -> Result<(), ManifestError> {
     for (rel_path, expected) in entries {
-        validate_relative_path(rel_path)?;
-        let full = root.join(rel_path);
-        let meta = match fs::symlink_metadata(&full) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(ManifestError::MissingFile {
-                    path: rel_path.clone(),
-                });
-            }
-            Err(source) => {
-                return Err(ManifestError::Io { path: full, source });
-            }
+        let Some((full, meta)) = symlink_metadata_no_follow_ancestors(root, rel_path)? else {
+            return Err(ManifestError::MissingFile {
+                path: rel_path.clone(),
+            });
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if !meta.is_file() {
             return Err(ManifestError::UnsafePath {
                 path: rel_path.clone(),
             });
@@ -279,6 +260,44 @@ fn verify_entries(entries: &BTreeMap<String, String>, root: &Path) -> Result<(),
         }
     }
     Ok(())
+}
+
+fn symlink_metadata_no_follow_ancestors(
+    root: &Path,
+    rel_path: &str,
+) -> Result<Option<(PathBuf, fs::Metadata)>, ManifestError> {
+    validate_relative_path(rel_path)?;
+    let mut current = root.to_path_buf();
+    let mut last_meta = None;
+    for component in Path::new(rel_path).components() {
+        match component {
+            Component::Normal(part) => {
+                current.push(part);
+                let meta = match fs::symlink_metadata(&current) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(source) => {
+                        return Err(ManifestError::Io {
+                            path: current,
+                            source,
+                        });
+                    }
+                };
+                if meta.file_type().is_symlink() {
+                    return Err(ManifestError::UnsafePath {
+                        path: rel_path.to_owned(),
+                    });
+                }
+                last_meta = Some(meta);
+            }
+            _ => {
+                return Err(ManifestError::UnsafePath {
+                    path: rel_path.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(last_meta.map(|meta| (current, meta)))
 }
 
 fn validate_relative_path(rel_path: &str) -> Result<(), ManifestError> {
