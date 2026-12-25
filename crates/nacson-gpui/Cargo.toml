@@ -26,4 +26,6 @@ tokio.workspace = true
 
 [dev-dependencies]
 nacson-daemon = { path = "../nacson-daemon" }
+nacson-oracle = { path = "../nacson-oracle" }
+proptest.workspace = true
 tempfile.workspace = true

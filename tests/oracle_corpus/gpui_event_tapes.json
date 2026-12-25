@@ -1,0 +1,511 @@
+{
+  "schema_version": 1,
+  "tapes": [
+    {
+      "id": "stale_while_revalidate_catalog_paint",
+      "kind": "catalog_partition",
+      "clock_ms": 1700000000000,
+      "initial_id": 1,
+      "host_filter": "zotDebian",
+      "summaries": [
+        {
+          "env": "zotDebian",
+          "thread_id": "bot-poteto",
+          "title": "@poteto",
+          "kind": "BotSession",
+          "project_id": "nac-son",
+          "bucket": "Pinned",
+          "unread": false,
+          "needs_gate": false,
+          "diff_stats": null,
+          "last_seq": 30
+        },
+        {
+          "env": "local",
+          "thread_id": "wt-gate",
+          "title": "feat/gate-ui",
+          "kind": "WorktreeAgent",
+          "project_id": "nac-son",
+          "bucket": "ActiveNeedsAttention",
+          "unread": false,
+          "needs_gate": true,
+          "diff_stats": [14, 3],
+          "last_seq": 12
+        },
+        {
+          "env": "buildBox",
+          "thread_id": "wt-build",
+          "title": "fix/musl-link",
+          "kind": "WorktreeAgent",
+          "project_id": "infra",
+          "bucket": "ActiveNeedsAttention",
+          "unread": true,
+          "needs_gate": false,
+          "diff_stats": [8, 2],
+          "last_seq": 90
+        },
+        {
+          "env": "zotDebian",
+          "thread_id": "wt-remote-unread",
+          "title": "feat/ssh-tunnel",
+          "kind": "WorktreeAgent",
+          "project_id": "nac-son",
+          "bucket": "ActiveNeedsAttention",
+          "unread": true,
+          "needs_gate": false,
+          "diff_stats": [21, 5],
+          "last_seq": 50
+        },
+        {
+          "env": "zotDebian",
+          "thread_id": "wt-remote-work",
+          "title": "chore/index-cache",
+          "kind": "WorktreeAgent",
+          "project_id": "nac-son",
+          "bucket": "Working",
+          "unread": false,
+          "needs_gate": false,
+          "diff_stats": null,
+          "last_seq": 40
+        },
+        {
+          "env": "local",
+          "thread_id": "wt-local-work",
+          "title": "chore/pty-bench",
+          "kind": "WorktreeAgent",
+          "project_id": "nac-son",
+          "bucket": "Working",
+          "unread": false,
+          "needs_gate": false,
+          "diff_stats": null,
+          "last_seq": 41
+        },
+        {
+          "env": "buildBox",
+          "thread_id": "room-ops",
+          "title": "ops-room",
+          "kind": "BotGroupRoom",
+          "project_id": null,
+          "bucket": "Snoozed",
+          "unread": false,
+          "needs_gate": false,
+          "diff_stats": null,
+          "last_seq": 10
+        },
+        {
+          "env": "local",
+          "thread_id": "wt-ungrouped",
+          "title": "scratch-note",
+          "kind": "WorktreeAgent",
+          "project_id": null,
+          "bucket": "Settled",
+          "unread": false,
+          "needs_gate": false,
+          "diff_stats": null,
+          "last_seq": 5
+        },
+        {
+          "env": "zotDebian",
+          "thread_id": "wt-settled-zot",
+          "title": "feat/old-zot",
+          "kind": "WorktreeAgent",
+          "project_id": "nac-son",
+          "bucket": "Settled",
+          "unread": false,
+          "needs_gate": false,
+          "diff_stats": [3, 1],
+          "last_seq": 4
+        }
+      ],
+      "expected_state": {
+        "replay_id": "paint-0000000000000001",
+        "all_within_wire_budget": true,
+        "unfiltered_collapsed": {
+          "environments": ["local", "buildBox", "zotDebian"],
+          "pinned": ["zotDebian/bot-poteto"],
+          "needs_you": ["local/wt-gate", "buildBox/wt-build", "zotDebian/wt-remote-unread"],
+          "needs_you_meta": [
+            { "ref": "local/wt-gate", "badge": "WT", "status": "GATE", "diff": "+14 -3" },
+            { "ref": "buildBox/wt-build", "badge": "WT", "status": "UNREAD", "diff": "+8 -2" },
+            { "ref": "zotDebian/wt-remote-unread", "badge": "WT", "status": "UNREAD", "diff": "+21 -5" }
+          ],
+          "needs_you_total": 3,
+          "needs_other": 0,
+          "working_count": 2,
+          "working_toggle": "▸ WORKING (2)",
+          "visible_working": [],
+          "snoozed": ["buildBox/room-ops"],
+          "settled_by_project": {
+            "UNGROUPED": ["local/wt-ungrouped"],
+            "nac-son": ["zotDebian/wt-settled-zot"]
+          }
+        },
+        "filtered_collapsed": {
+          "environments": ["local", "buildBox", "zotDebian"],
+          "pinned": ["zotDebian/bot-poteto"],
+          "needs_you": ["zotDebian/wt-remote-unread"],
+          "needs_you_meta": [
+            { "ref": "zotDebian/wt-remote-unread", "badge": "WT", "status": "UNREAD", "diff": "+21 -5" }
+          ],
+          "needs_you_total": 3,
+          "needs_other": 2,
+          "working_count": 1,
+          "working_toggle": "▸ WORKING (1)",
+          "visible_working": [],
+          "snoozed": [],
+          "settled_by_project": {
+            "nac-son": ["zotDebian/wt-settled-zot"]
+          }
+        },
+        "filtered_expanded": {
+          "environments": ["local", "buildBox", "zotDebian"],
+          "pinned": ["zotDebian/bot-poteto"],
+          "needs_you": ["zotDebian/wt-remote-unread"],
+          "needs_you_meta": [
+            { "ref": "zotDebian/wt-remote-unread", "badge": "WT", "status": "UNREAD", "diff": "+21 -5" }
+          ],
+          "needs_you_total": 3,
+          "needs_other": 2,
+          "working_count": 1,
+          "working_toggle": "▾ WORKING (1)",
+          "visible_working": ["zotDebian/wt-remote-work"],
+          "snoozed": [],
+          "settled_by_project": {
+            "nac-son": ["zotDebian/wt-settled-zot"]
+          }
+        }
+      }
+    },
+    {
+      "id": "socket_drop_duplicate_seq_and_popout_isolation",
+      "kind": "socket_reconnect_replay",
+      "clock_ms": 1700000001000,
+      "initial_id": 10,
+      "thread_id": "th-sock",
+      "branch": "feat/replay",
+      "prompt_before_drop": "before-drop",
+      "prompt_after_restart": "after-restart",
+      "switch_driver": { "kind": "CodexAppServer", "binary": "codex" },
+      "duplicate_replay_seqs": [1, 2, 2, 3, 4, 3, 1],
+      "expected_state": {
+        "subscribers_with_popouts": 3,
+        "popout_closed": true,
+        "subscribers_after_popout_close": 2,
+        "active_popouts_after_close": 1,
+        "catalog_etag_reused": true,
+        "history_etag_reused_initial": true,
+        "popouts_received_same_seq": true,
+        "history_refreshed_after_append": true,
+        "history_etag_reused_after_append": true,
+        "primary_connected_after_reconnect": true,
+        "surviving_popout_received_reconnect": true,
+        "unique_reconnect_seqs": true,
+        "exact_reconnect_seqs": true,
+        "extra_after_reconnect": false,
+        "deduped_seqs": [1, 2, 3, 4],
+        "final_driver": "CodexAppServer"
+      }
+    },
+    {
+      "id": "zotdebian_offline_fail_fast_write_rollback",
+      "kind": "offline_fail_fast",
+      "clock_ms": 1700000002000,
+      "initial_id": 20,
+      "offline_host": "zotDebian",
+      "gate_id": "gate-42",
+      "initial_driver": { "kind": "ClaudeStreamJson", "binary": "claude" },
+      "target_driver": { "kind": "CodexAppServer", "binary": "codex" },
+      "cached_summaries": [
+        {
+          "env": "zotDebian",
+          "thread_id": "wt-remote",
+          "title": "feat/cached-remote",
+          "kind": "WorktreeAgent",
+          "project_id": "nac-son",
+          "bucket": "ActiveNeedsAttention",
+          "unread": false,
+          "needs_gate": true,
+          "diff_stats": [5, 1],
+          "last_seq": 7
+        },
+        {
+          "env": "local",
+          "thread_id": "wt-local",
+          "title": "chore/local-work",
+          "kind": "WorktreeAgent",
+          "project_id": "nac-son",
+          "bucket": "Working",
+          "unread": false,
+          "needs_gate": false,
+          "diff_stats": null,
+          "last_seq": 8
+        }
+      ],
+      "expected_state": {
+        "remote_badge": "READ-ONLY CACHE",
+        "local_badge": null,
+        "cached_summary_count": 2,
+        "events_still_readable": 1,
+        "rejected": {
+          "approve_gate": { "severity": "Error", "offline_env": "zotDebian", "mentions_no_retry": true },
+          "commit": { "severity": "Error", "offline_env": "zotDebian", "mentions_no_retry": true },
+          "send_prompt": { "severity": "Error", "offline_env": "zotDebian", "mentions_no_retry": true },
+          "set_pinned": { "severity": "Error", "offline_env": "zotDebian", "mentions_no_retry": true },
+          "switch_driver": { "severity": "Error", "offline_env": "zotDebian", "mentions_no_retry": true }
+        },
+        "driver_after_rollback": "ClaudeStreamJson",
+        "codex_profile_after_rollback": "CodexAppServer",
+        "pending_gates_after_rollback": ["gate-42"],
+        "pinned_after_rollback": false,
+        "active_notice_offline_env": "zotDebian",
+        "daemon_offline_env": "zotDebian"
+      }
+    },
+    {
+      "id": "quiet_working_to_needs_you_promotion",
+      "kind": "working_promotion",
+      "clock_ms": 1700000003000,
+      "initial_id": 30,
+      "promote_gate_thread": "wt-quiet",
+      "initial_summaries": [
+        {
+          "env": "local",
+          "thread_id": "wt-quiet",
+          "title": "feat/quiet-worker",
+          "kind": "WorktreeAgent",
+          "project_id": "nac-son",
+          "bucket": "Working",
+          "unread": false,
+          "needs_gate": false,
+          "diff_stats": null,
+          "last_seq": 10
+        },
+        {
+          "env": "zotDebian",
+          "thread_id": "wt-child",
+          "title": "fix/remote-child",
+          "kind": "WorktreeAgent",
+          "project_id": "nac-son",
+          "bucket": "Working",
+          "unread": false,
+          "needs_gate": false,
+          "diff_stats": null,
+          "last_seq": 11
+        },
+        {
+          "env": "local",
+          "thread_id": "wt-unread-existing",
+          "title": "docs/existing-unread",
+          "kind": "WorktreeAgent",
+          "project_id": "nac-son",
+          "bucket": "ActiveNeedsAttention",
+          "unread": true,
+          "needs_gate": false,
+          "diff_stats": [2, 0],
+          "last_seq": 15
+        }
+      ],
+      "expected_state": {
+        "initial_working_count": 2,
+        "initial_visible_working": [],
+        "initial_needs_you_total": 1,
+        "quiet_affects_catalog": [false, false],
+        "promotion_affects_catalog": {
+          "bucket_changed": true,
+          "decision_gate_mail": true,
+          "gate_requested": true,
+          "worker_failed": true
+        },
+        "daemon_needs_you_order": ["local/wt-gate", "local/wt-done", "local/wt-fail"],
+        "daemon_buckets": {
+          "local/wt-done": { "bucket": "ActiveNeedsAttention", "needs_gate": false, "unread": true },
+          "local/wt-fail": { "bucket": "ActiveNeedsAttention", "needs_gate": false, "unread": true },
+          "local/wt-gate": { "bucket": "ActiveNeedsAttention", "needs_gate": true, "unread": false }
+        },
+        "wt_gate_pending_gates": ["gate-remote-1"],
+        "after_promotion_working_count": 1,
+        "after_promotion_needs_you_total": 2,
+        "after_promotion_needs_you_order": ["local/wt-quiet", "local/wt-unread-existing"],
+        "stale_request_generation_rejected": true
+      }
+    },
+    {
+      "id": "at_mention_cross_server_serialization_and_pr_copy",
+      "kind": "mention_serialization",
+      "clock_ms": 1700000004000,
+      "initial_id": 40,
+      "email_sample": "email ops@example.com",
+      "composer_input": "please check @pot",
+      "pr_urls": {
+        "local:wt-pr": "  https://github.com/org/nac-son/pull/42  ",
+        "buildBox:room-ops": "   "
+      },
+      "summaries": [
+        {
+          "env": "zotDebian",
+          "thread_id": "bot-poteto",
+          "title": "@poteto",
+          "kind": "BotSession",
+          "project_id": "nac-son",
+          "bucket": "Pinned",
+          "unread": false,
+          "needs_gate": false,
+          "diff_stats": null,
+          "last_seq": 30
+        },
+        {
+          "env": "local",
+          "thread_id": "wt-pr",
+          "title": "feat/mention-chip",
+          "kind": "WorktreeAgent",
+          "project_id": "nac-son",
+          "bucket": "ActiveNeedsAttention",
+          "unread": false,
+          "needs_gate": true,
+          "diff_stats": [10, 2],
+          "last_seq": 20
+        },
+        {
+          "env": "buildBox",
+          "thread_id": "room-ops",
+          "title": "Ops Room",
+          "kind": "BotGroupRoom",
+          "project_id": null,
+          "bucket": "Working",
+          "unread": false,
+          "needs_gate": false,
+          "diff_stats": null,
+          "last_seq": 10
+        }
+      ],
+      "expected_state": {
+        "email_ignored": true,
+        "active_query": "pot",
+        "resolved_handles": ["@poteto"],
+        "replaced_composer": "please check @poteto ",
+        "first_payload": {
+          "version": 1,
+          "source": { "environment_id": "zotDebian" },
+          "records": [
+            {
+              "handle": "@poteto",
+              "thread_id": "bot-poteto",
+              "title": "@poteto",
+              "kind": "BotSession",
+              "project_id": "nac-son",
+              "diff_stats": null
+            }
+          ]
+        },
+        "grouped_payloads": [
+          {
+            "version": 1,
+            "source": { "environment_id": "buildBox" },
+            "records": [
+              {
+                "handle": "@ops-room",
+                "thread_id": "room-ops",
+                "title": "Ops Room",
+                "kind": "BotGroupRoom",
+                "project_id": null,
+                "diff_stats": null
+              }
+            ]
+          },
+          {
+            "version": 1,
+            "source": { "environment_id": "local" },
+            "records": [
+              {
+                "handle": "@feat/mention-chip",
+                "thread_id": "wt-pr",
+                "title": "feat/mention-chip",
+                "kind": "WorktreeAgent",
+                "project_id": "nac-son",
+                "diff_stats": [10, 2],
+                "pr_url": "https://github.com/org/nac-son/pull/42"
+              }
+            ]
+          },
+          {
+            "version": 1,
+            "source": { "environment_id": "zotDebian" },
+            "records": [
+              {
+                "handle": "@poteto",
+                "thread_id": "bot-poteto",
+                "title": "@poteto",
+                "kind": "BotSession",
+                "project_id": "nac-son",
+                "diff_stats": null
+              }
+            ]
+          }
+        ],
+        "copied_references": {
+          "buildBox/room-ops": "@ops-room (buildBox:room-ops)",
+          "local/wt-pr": "https://github.com/org/nac-son/pull/42",
+          "zotDebian/bot-poteto": "@poteto (zotDebian:bot-poteto)"
+        }
+      }
+    },
+    {
+      "id": "utf8_hangul_emoji_plex_diff_and_pty_boundaries",
+      "kind": "utf8_plex_diff_pty",
+      "clock_ms": 1700000005000,
+      "initial_id": 50,
+      "hangul_unit": "한글제목",
+      "emoji_unit": "👨‍💻🚀",
+      "diff_patch": "diff --git a/notes.md b/notes.md\n--- a/notes.md\n+++ b/notes.md\n@@ -1,4 +1,3 @@\n 헤더 🚀\n-----\n-old 한글\n+new 👨‍💻\n tail\n",
+      "pty_line": "한글OK\u001b[32m테스트\u001b[0m",
+      "expected_state": {
+        "paper_theme": {
+          "canvas_hex": "0xfdfcfc",
+          "primary_hex": "0x201d1d",
+          "radius_px": 4.0,
+          "chrome_chain": ["IBM Plex Mono", "IBM Plex Sans KR", "monospace"],
+          "prose_chain": ["IBM Plex Sans", "IBM Plex Sans KR", "sans-serif"],
+          "callout_chain": ["IBM Plex Serif", "IBM Plex Sans KR", "serif"],
+          "fallback_cjk_only": "IBM Plex Sans KR",
+          "fallback_none": "monospace"
+        },
+        "charcoal_pure_mono": {
+          "canvas_hex": "0x161414",
+          "prose_primary": "IBM Plex Mono",
+          "callout_primary": "IBM Plex Mono"
+        },
+        "font_clamps": {
+          "small": 12.0,
+          "zero": 12.0,
+          "negative": 12.0,
+          "nan": 12.0,
+          "inf": 12.0,
+          "normal": 14.5
+        },
+        "summary_bounds": {
+          "hangul_within_512": true,
+          "hangul_roundtrip_ok": true,
+          "emoji_within_512": true,
+          "emoji_roundtrip_ok": true,
+          "emoji_preserves_zwj_prefix": true
+        },
+        "diff": {
+          "unified_kinds": ["Context", "Removed", "Removed", "Added", "Context"],
+          "split_kinds": ["Context", "Modified", "Removed", "Context"],
+          "horizontal_rule_preserved": true,
+          "expanded_256k_ok": true,
+          "preserved_after_capped_refresh": true
+        },
+        "pty": {
+          "first_visible": "한글OK테스트",
+          "drained_partial": 4,
+          "still_dirty_after_partial": true,
+          "remaining_after_partial": 22,
+          "drained_rest": 22,
+          "dirty_after_full": false,
+          "flood_within_1mib": true
+        }
+      }
+    }
+  ]
+}

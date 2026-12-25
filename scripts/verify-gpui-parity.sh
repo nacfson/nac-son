@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MANIFEST="${REPO_ROOT}/Cargo.toml"
+FORBIDDEN_CRATES=(
+    nacson-ssh
+    nacson-core
+    nacson-daemon
+    nacson-oracle
+    reqwest
+    rusqlite
+)
+
+usage() {
+    echo "usage: $0 [--self-test]" >&2
+    exit 2
+}
+
+check_gpui_dependency_tree() {
+    local tree_output
+    tree_output="$(cat)"
+    if [[ -z "${tree_output}" ]]; then
+        echo "error: empty cargo tree output for nacson-gpui" >&2
+        return 1
+    fi
+
+    local crate
+    for crate in "${FORBIDDEN_CRATES[@]}"; do
+        if grep -Eq "(^|[^a-zA-Z0-9_-])${crate}([^a-zA-Z0-9_-]|$)" <<< "${tree_output}"; then
+            echo "error: forbidden normal dependency detected in nacson-gpui: ${crate}" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+run_dependency_boundary_self_test() {
+    local clean_tree=$'nacson-gpui v0.1.0\n├── gpui v0.3.0\n└── nacson-proto v0.1.0'
+    if ! printf '%s\n' "${clean_tree}" | check_gpui_dependency_tree; then
+        echo "self-test failed: clean synthetic tree was rejected" >&2
+        exit 1
+    fi
+
+    local crate synthetic_tree
+    for crate in "${FORBIDDEN_CRATES[@]}"; do
+        synthetic_tree=$'nacson-gpui v0.1.0\n└── '"${crate}"' v0.1.0'
+        if printf '%s\n' "${synthetic_tree}" | check_gpui_dependency_tree 2>/dev/null; then
+            echo "self-test failed: forbidden crate ${crate} escaped boundary check" >&2
+            exit 1
+        fi
+    done
+
+    if printf '' | check_gpui_dependency_tree 2>/dev/null; then
+        echo "self-test failed: empty dependency tree escaped boundary check" >&2
+        exit 1
+    fi
+}
+
+if [[ $# -gt 1 ]]; then
+    usage
+fi
+
+if [[ $# -eq 1 ]]; then
+    if [[ "$1" != "--self-test" ]]; then
+        usage
+    fi
+    bash "${REPO_ROOT}/scripts/verify-oracle-integrity.sh" --self-test
+    run_dependency_boundary_self_test
+    cargo test --manifest-path "${MANIFEST}" -p nacson-gpui --test client_runtime_oracle \
+        seeded_negative_controls -- --exact --nocapture
+    echo "SELF_TEST_CAUGHT_GPUI_SEEDED_BUGS"
+    exit 0
+fi
+
+TREE_OUTPUT="$(cargo tree --manifest-path "${MANIFEST}" -p nacson-gpui --edges normal)"
+printf '%s\n' "${TREE_OUTPUT}" | check_gpui_dependency_tree
+echo "GPUI_BOUNDARY_CLEAN"
+
+cargo test --manifest-path "${MANIFEST}" -p nacson-gpui --test client_runtime_oracle
+echo "GPUI_DIFF_CLUSTERS=0"
+
+bash "${REPO_ROOT}/scripts/verify-oracle-integrity.sh" --check
