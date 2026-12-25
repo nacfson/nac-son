@@ -1,6 +1,7 @@
 pub mod client;
 pub mod sidebar;
 pub mod theme;
+pub mod timeline;
 
 pub use client::{
     ClientError, ClientStreamEvent, LocalDaemonClient, MAX_CLIENT_FRAME_BYTES, WindowSubscription,
@@ -17,4 +18,13 @@ pub use theme::{
     DARK_SURFACE_3, FontMode, FontStack, HAIRLINE_PX, MIN_FONT_PX, OpenCodePlexTheme,
     PAPER_CANVAS, PAPER_SURFACE_1, PAPER_SURFACE_2, PAPER_SURFACE_3, RADIUS_PX,
     STRONG_FOCUS_BORDER, ThemePolarity,
+};
+pub use timeline::{
+    COMPOSER_SHORTCUT_HINT, ComposerCommand, GateResolution, MentionCandidate, NoticeSeverity,
+    THREAD_REFERENCE_VERSION, TIMELINE_BADGE_FONT_PX, TIMELINE_BODY_FONT_PX,
+    TIMELINE_CALLOUT_FONT_PX, TIMELINE_HEADER_FONT_PX, TIMELINE_META_FONT_PX, TextSegment,
+    ThreadReferencePayload, ThreadReferenceRecord, ThreadReferenceSource, TimelineChromeTokens,
+    TimelineController, TimelineView, TimelineViewEvent, UiNotice, UserThreadAction,
+    copy_thread_reference, extract_active_at_query, format_token_progress, parse_composer_input,
+    resolve_at_query, split_prose_and_callouts,
 };

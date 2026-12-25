@@ -8,6 +8,8 @@ license.workspace = true
 gpui.workspace = true
 nacson-proto = { path = "../nacson-proto" }
 postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
