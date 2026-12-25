@@ -17,3 +17,13 @@ Companion addendum to `docs/superpowers/verification/regression-rules.md` (left 
 - **Shadow `~/.ssh/config` redaction invariant:** `nacsond --shadow-ssh-config-check` must emit only `SHADOW_SSH_HOSTS_CHECKED=<n>`, `SHADOW_SSH_DIFF_CLUSTERS=<k>`, and fixed-schema `DiffFingerprint` metadata (`hash`, `stage`, `pointer`, `expected`, `actual`). Aliases, hostnames, usernames, IPs, ports, key paths, and `ssh` stderr must never appear in stdout, stderr, or JSON pointer keys.
 
 - **Frozen vector enforcement:** Both `readconf` cluster hashes above are encoded permanently in `tests/oracle_corpus/t3code_ssh_vectors.json` under `config_readconf_single_quote_and_case_sensitivity`.
+
+## Whole-Branch Hardening Rules
+
+- **`.gitattributes` `filter.*` and global git config neutralization:** `ReadOnlyCommandGuard::run_read_only` clears `GIT_*`, sets `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_ATTR_NOSYSTEM=1`, discovers configured `[filter "<name>"]` subsections in pure Rust via `gix::discover` (rejecting empty, non-UTF-8, or `\0`/`\n`/`\r`/`=` names), and prepends `-c filter.<name>.clean= -c filter.<name>.smudge= -c filter.<name>.process= -c filter.<name>.required=false` before the `git` subcommand so `git status` and `git diff` never execute repository-local filter commands.
+
+- **`TimelinePage.history_etag` alignment:** `PrebuiltPayload::build_with_etag` binds a `TimelinePage` payload's `etag` directly to `page.history_etag` in both `nacson-core` and `nacson-daemon`'s remote history cache so `page.history_etag == payload.etag == summary.history_etag == HTTP ETag` and `If-None-Match: <page.history_etag>` returns HTTP `304 Not Modified`.
+
+- **`subscribe_deltas` 1,000-event truncation signaling:** `sql::load_events_after` queries `limit + 1` rows descending and returns `(events, truncated)` with the newest `limit` events in ascending order. When `truncated` is `true`, `/api/events/ws` closes immediately with code `1013` and reason `replay_truncated:resync_required`, and Unix RPC `SubscribeDeltas` returns `RpcError::InvalidRequest` requiring resync instead of silently skipping missed events.
+
+- **Non-ELF `codex.js` wrapper refusal:** `find_executable_in_path` skips empty and relative `PATH` entries, and `CodexAppServerDriver::spawn_turn` validates via `resolve_native_codex_binary_strict` that the resolved executable is a native ELF binary, rejecting non-ELF script wrappers such as `codex.js` with `ErrorKind::InvalidData` instead of spawning Node.js.

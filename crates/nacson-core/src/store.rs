@@ -222,6 +222,20 @@ struct StoreInner {
     thread_etags: HashMap<ThreadId, Etag>,
 }
 
+impl StoreInner {
+    fn subscribe_deltas_checked(
+        &self,
+        env_id: &EnvironmentId,
+        delta_tx: &broadcast::Sender<TimelineEvent>,
+        since: SeqCursor,
+    ) -> Result<(Vec<TimelineEvent>, bool, broadcast::Receiver<TimelineEvent>), CoreError> {
+        let rx = delta_tx.subscribe();
+        let (events, truncated) =
+            sql::load_events_after(&self.conn, env_id, since, MAX_DELTA_REPLAY_EVENTS)?;
+        Ok((events, truncated, rx))
+    }
+}
+
 pub struct StateStore {
     env_id: EnvironmentId,
     inner: Mutex<StoreInner>,
@@ -361,7 +375,6 @@ impl StateStore {
             None
         };
 
-        // Pre-building snapshots above guarantees post-commit memory swaps stay infallible.
         tx.commit()?;
 
         for rec in updated_threads {
@@ -411,32 +424,31 @@ impl StateStore {
         limit: usize,
     ) -> Result<Vec<TimelineEvent>, CoreError> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        sql::load_events_after(&inner.conn, &self.env_id, since, limit)
+        sql::load_events_after(&inner.conn, &self.env_id, since, limit).map(|(events, _)| events)
+    }
+
+    pub fn subscribe_deltas_checked(
+        &self,
+        since: SeqCursor,
+    ) -> Result<(Vec<TimelineEvent>, bool, broadcast::Receiver<TimelineEvent>), CoreError> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.subscribe_deltas_checked(&self.env_id, &self.delta_tx, since)
     }
 
     pub fn subscribe_deltas(
         &self,
         since: SeqCursor,
     ) -> (Vec<TimelineEvent>, broadcast::Receiver<TimelineEvent>) {
-        // Subscribe while holding the store lock so replay and live broadcast share one cut.
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rx = self.delta_tx.subscribe();
-        let events = match sql::load_events_after(
-            &inner.conn,
-            &self.env_id,
-            since,
-            MAX_DELTA_REPLAY_EVENTS,
-        ) {
-            Ok(events) => events,
+        match self.subscribe_deltas_checked(since) {
+            Ok((events, _truncated, rx)) => (events, rx),
             Err(err) => {
                 eprintln!(
                     "nacson-core: subscribe_deltas replay failed for since={}: {err}",
                     since.0
                 );
-                Vec::new()
+                (Vec::new(), self.delta_tx.subscribe())
             }
-        };
-        (events, rx)
+        }
     }
 
     pub fn thread_bucket(&self, thread_id: &ThreadId) -> Result<ShelfBucket, CoreError> {

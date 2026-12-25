@@ -175,7 +175,7 @@ impl AgentProviderDriver for CodexAppServerDriver {
         events_tx: mpsc::Sender<DriverEvent>,
     ) -> Result<Box<dyn ActiveDriverTurn>, DriverError> {
         let args = ["app-server".to_owned()];
-        let binary = codex::resolve_native_codex_binary(&self.binary);
+        let binary = codex::resolve_native_codex_binary_strict(&self.binary)?;
         let cwd_owned = cwd.to_path_buf();
         let prompt_owned = prompt.to_owned();
         spawn_process_turn(&binary, &args, cwd, move |stdout, stdin| async move {
@@ -274,7 +274,6 @@ impl ActiveDriverTurn for ProcessTurn {
             )));
         }
 
-        // Only treat non-zero exit as an error when the child exited on its own.
         if !forced_stop
             && let Some(status) = status
             && !status.success()

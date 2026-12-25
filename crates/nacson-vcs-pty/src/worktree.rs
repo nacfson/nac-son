@@ -121,7 +121,7 @@ impl WorktreeManager {
     pub fn expand_file_patch(worktree_path: &Path, rel_path: &str) -> Result<String, VcsError> {
         let repo = open_repo(worktree_path)?;
         let canon_wt = std::fs::canonicalize(worktree_path)?;
-        validate_rel_path(&canon_wt, rel_path, true)?;
+        validate_rel_path(&canon_wt, rel_path, LeafSymlinkPolicy::RequireContainedTarget)?;
 
         let has_head = repo.head_id().is_ok();
         let head_tree = if has_head {
@@ -169,7 +169,6 @@ impl WorktreeManager {
         add.arg("-C").arg(worktree_path).args(["add", "-A"]);
         run_checked_command(add, "git", &[0])?;
 
-        // Pass the commit message on stdin so messages starting with '-' cannot be parsed as flags.
         let mut child = Command::new("git")
             .arg("-C")
             .arg(worktree_path)
@@ -308,10 +307,15 @@ fn worktree_slug(branch: &str) -> String {
     format!("{prefix}-{short_hex}")
 }
 
+enum LeafSymlinkPolicy {
+    AllowUnresolved,
+    RequireContainedTarget,
+}
+
 fn validate_rel_path(
     canon_wt: &Path,
     rel_path: &str,
-    check_leaf_symlink: bool,
+    leaf_policy: LeafSymlinkPolicy,
 ) -> Result<(), VcsError> {
     if rel_path.is_empty() || rel_path.starts_with('-') || rel_path.contains('\0') {
         return Err(VcsError::InvalidPath(rel_path.to_string()));
@@ -343,7 +347,7 @@ fn validate_rel_path(
                     "symlink ancestor rejected: {rel_path}"
                 )));
             }
-            if check_leaf_symlink {
+            if matches!(leaf_policy, LeafSymlinkPolicy::RequireContainedTarget) {
                 let target = std::fs::canonicalize(&cur)
                     .map_err(|_| VcsError::InvalidPath(rel_path.to_string()))?;
                 if !target.starts_with(canon_wt) {
@@ -435,8 +439,7 @@ fn build_diff_entry(
     rel_path: &str,
     is_untracked: bool,
 ) -> Result<DiffFileEntry, VcsError> {
-    // Leaf symlinks are diffed as target strings by git and never followed here.
-    validate_rel_path(canon_wt, rel_path, false)?;
+    validate_rel_path(canon_wt, rel_path, LeafSymlinkPolicy::AllowUnresolved)?;
     let disk_path = canon_wt.join(rel_path);
     let disk_meta = std::fs::symlink_metadata(&disk_path).ok();
     let head_entry = head_tree
@@ -631,6 +634,58 @@ fn git_diff_command(worktree_path: &Path, rel_path: &str, no_index: bool) -> Com
     cmd
 }
 
+struct UnifiedDiffHunkCounter {
+    in_hunk: bool,
+    at_line_start: bool,
+    line_prefix: [u8; 3],
+    line_prefix_len: usize,
+    added: u32,
+    removed: u32,
+}
+
+impl UnifiedDiffHunkCounter {
+    fn new() -> Self {
+        Self {
+            in_hunk: false,
+            at_line_start: true,
+            line_prefix: [0u8; 3],
+            line_prefix_len: 0,
+            added: 0,
+            removed: 0,
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        for &b in chunk {
+            if self.at_line_start {
+                if self.in_hunk {
+                    match b {
+                        b'+' => self.added = self.added.saturating_add(1),
+                        b'-' => self.removed = self.removed.saturating_add(1),
+                        _ => {}
+                    }
+                    self.at_line_start = b == b'\n';
+                } else {
+                    if self.line_prefix_len < 3 && b != b'\n' {
+                        self.line_prefix[self.line_prefix_len] = b;
+                        self.line_prefix_len += 1;
+                    }
+                    if self.line_prefix_len == 3 || b == b'\n' {
+                        if self.line_prefix[..self.line_prefix_len] == *b"@@ " {
+                            self.in_hunk = true;
+                        }
+                        self.at_line_start = b == b'\n';
+                        self.line_prefix_len = 0;
+                    }
+                }
+            } else if b == b'\n' {
+                self.at_line_start = true;
+                self.line_prefix_len = 0;
+            }
+        }
+    }
+}
+
 fn stream_git_diff_stats(
     worktree_path: &Path,
     rel_path: &str,
@@ -652,10 +707,7 @@ fn stream_git_diff_stats(
         inline_bytes: Vec::new(),
     };
     let mut utf8 = StreamUtf8Checker::new();
-    let mut in_hunk = false;
-    let mut at_line_start = true;
-    let mut line_prefix = [0u8; 3];
-    let mut line_prefix_len = 0usize;
+    let mut hunk_counter = UnifiedDiffHunkCounter::new();
 
     let stderr_buf = std::thread::scope(|scope| -> Result<Vec<u8>, std::io::Error> {
         let stderr_handle = scope.spawn(move || read_capped_stderr(stderr));
@@ -676,38 +728,13 @@ fn stream_git_diff_stats(
             } else if !stats.capped {
                 stats.inline_bytes.extend_from_slice(chunk);
             }
-
-            // Count +/- only after the first @@ header so file headers never skew stats.
-            for &b in chunk {
-                if at_line_start {
-                    if in_hunk {
-                        match b {
-                            b'+' => stats.added = stats.added.saturating_add(1),
-                            b'-' => stats.removed = stats.removed.saturating_add(1),
-                            _ => {}
-                        }
-                        at_line_start = b == b'\n';
-                    } else {
-                        if line_prefix_len < 3 && b != b'\n' {
-                            line_prefix[line_prefix_len] = b;
-                            line_prefix_len += 1;
-                        }
-                        if line_prefix_len == 3 || b == b'\n' {
-                            if line_prefix[..line_prefix_len] == *b"@@ " {
-                                in_hunk = true;
-                            }
-                            at_line_start = b == b'\n';
-                            line_prefix_len = 0;
-                        }
-                    }
-                } else if b == b'\n' {
-                    at_line_start = true;
-                    line_prefix_len = 0;
-                }
-            }
+            hunk_counter.feed(chunk);
         }
         stderr_handle.join().unwrap_or_else(|_| Ok(Vec::new()))
     })?;
+
+    stats.added = hunk_counter.added;
+    stats.removed = hunk_counter.removed;
 
     let status = child.wait()?;
     let code = status.code();
@@ -1042,7 +1069,7 @@ mod tests {
         let canon_wt = std::fs::canonicalize(&wt).unwrap();
         assert!(
             matches!(
-                validate_rel_path(&canon_wt, "escape_dir/secret.txt", false),
+                validate_rel_path(&canon_wt, "escape_dir/secret.txt", LeafSymlinkPolicy::AllowUnresolved),
                 Err(VcsError::InvalidPath(msg)) if msg.contains("symlink ancestor")
             ),
             "ancestor symlink must remain rejected even when leaf check is skipped"

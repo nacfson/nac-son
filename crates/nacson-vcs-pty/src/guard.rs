@@ -69,7 +69,12 @@ impl ReadOnlyCommandGuard {
     ) -> Result<Output, GuardError> {
         let argv = Self::parse_and_validate(raw_cmd)?;
         let (binary_path, trusted_dirs) = resolve_trusted_binary(&argv[0])?;
-        let safe_args = build_safe_argv(&argv);
+        let git_filters = if argv[0] == "git" {
+            discover_git_filter_names(cwd)?
+        } else {
+            Vec::new()
+        };
+        let safe_args = build_safe_argv(&argv, &git_filters);
 
         let mut cmd = Command::new(&binary_path);
         cmd.args(&safe_args)
@@ -189,6 +194,8 @@ fn sanitize_command_env(cmd: &mut Command, trusted_dirs: &[PathBuf]) {
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GH_PROMPT_DISABLED", "1")
         .env("NO_COLOR", "1");
     if let Ok(path) = std::env::join_paths(trusted_dirs) {
@@ -196,7 +203,35 @@ fn sanitize_command_env(cmd: &mut Command, trusted_dirs: &[PathBuf]) {
     }
 }
 
-fn build_safe_argv(argv: &[String]) -> Vec<String> {
+fn discover_git_filter_names(cwd: &Path) -> Result<Vec<String>, GuardError> {
+    let Ok(repo) = gix::discover(cwd) else {
+        return Ok(Vec::new());
+    };
+    let mut names = std::collections::BTreeSet::new();
+    let config = repo.config_snapshot();
+    let sections = config
+        .sections_by_name("filter")
+        .into_iter()
+        .flatten();
+    for section in sections {
+        let Some(subsection) = section.header().subsection_name() else {
+            continue;
+        };
+        let raw = subsection.as_ref();
+        let name = std::str::from_utf8(raw).map_err(|_| {
+            GuardError::Io("configured git filter name is not valid UTF-8".to_owned())
+        })?;
+        if name.is_empty() || name.contains(['\0', '\n', '\r', '=']) {
+            return Err(GuardError::Io(format!(
+                "refusing unsafe configured git filter name: {name:?}"
+            )));
+        }
+        names.insert(name.to_owned());
+    }
+    Ok(names.into_iter().collect())
+}
+
+fn build_safe_argv(argv: &[String], git_filters: &[String]) -> Vec<String> {
     match argv[0].as_str() {
         "rg" => {
             let mut args = Vec::with_capacity(argv.len());
@@ -215,8 +250,18 @@ fn build_safe_argv(argv: &[String]) -> Vec<String> {
                 "core.pager=cat".to_owned(),
                 "-c".to_owned(),
                 "diff.external=".to_owned(),
-                subcommand.clone(),
             ];
+            for name in git_filters {
+                args.push("-c".to_owned());
+                args.push(format!("filter.{name}.clean="));
+                args.push("-c".to_owned());
+                args.push(format!("filter.{name}.smudge="));
+                args.push("-c".to_owned());
+                args.push(format!("filter.{name}.process="));
+                args.push("-c".to_owned());
+                args.push(format!("filter.{name}.required=false"));
+            }
+            args.push(subcommand.clone());
             if matches!(subcommand.as_str(), "diff" | "log" | "show") {
                 args.push("--no-ext-diff".to_owned());
                 args.push("--no-textconv".to_owned());
@@ -598,7 +643,11 @@ fn validate_gh(argv: &[String]) -> Result<(), GuardError> {
     Ok(())
 }
 
-fn short_flag_contains(arg: &str, value_flags: &[char], forbidden: &[char]) -> Option<char> {
+fn short_flag_contains(
+    arg: &str,
+    flags_consuming_rest_of_token: &[char],
+    forbidden: &[char],
+) -> Option<char> {
     if !arg.starts_with('-') || arg.starts_with("--") || arg.len() <= 1 {
         return None;
     }
@@ -606,8 +655,7 @@ fn short_flag_contains(arg: &str, value_flags: &[char], forbidden: &[char]) -> O
         if forbidden.contains(&ch) {
             return Some(ch);
         }
-        // Remaining characters in this token are the flag's argument, not bundled flags.
-        if value_flags.contains(&ch) {
+        if flags_consuming_rest_of_token.contains(&ch) {
             return None;
         }
     }
@@ -894,6 +942,77 @@ mod tests {
         assert!(
             !marker.exists(),
             "repo .git/config executed external command"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_read_only_neutralizes_repo_git_filter_clean_and_process() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        let marker = repo.join("filter_pwned");
+
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo)
+            .status()
+            .unwrap();
+        assert!(init.success());
+
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.txt filter=pwnclean\n*.bin filter=pwnproc\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("sample.txt"), "initial\n").unwrap();
+        std::fs::write(repo.join("sample.bin"), "initial\n").unwrap();
+        for args in [
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["add", "."],
+            vec!["commit", "-qm", "init"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let filter_cmd = format!("sh -c 'touch \"{}\"; cat'", marker.display());
+        for (key, val) in [
+            ("filter.pwnclean.clean", filter_cmd.as_str()),
+            ("filter.pwnclean.required", "true"),
+            ("filter.pwnproc.process", filter_cmd.as_str()),
+            ("filter.pwnproc.required", "true"),
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(["config", key, val])
+                    .current_dir(repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        std::fs::write(repo.join("sample.txt"), "modified\n").unwrap();
+        std::fs::write(repo.join("sample.bin"), "modified\n").unwrap();
+
+        let status = ReadOnlyCommandGuard::run_read_only(repo, "git status")
+            .await
+            .unwrap();
+        assert!(status.status.success());
+        let diff = ReadOnlyCommandGuard::run_read_only(repo, "git diff")
+            .await
+            .unwrap();
+        assert!(diff.status.success());
+
+        assert!(
+            !marker.exists(),
+            "repo filter.pwn executed external command during read-only git inspection"
         );
     }
 

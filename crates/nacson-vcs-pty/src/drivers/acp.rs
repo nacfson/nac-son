@@ -227,7 +227,6 @@ where
                     });
                     emit_events(&events_tx, events).await?;
 
-                    // Fail closed immediately so the server never blocks awaiting an interactive gate.
                     if value.get("method").and_then(Value::as_str)
                         == Some("session/request_permission")
                         && let Some(req_id) = value.get("id")

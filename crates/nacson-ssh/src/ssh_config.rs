@@ -11,8 +11,11 @@ use serde::{Deserialize, Serialize};
 use crate::SshError;
 
 pub const DEFAULT_SSH_COMMAND_TIMEOUT: Duration = Duration::from_millis(60_000);
+pub const MAX_SSH_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SSH_STDERR_BYTES: usize = 64 * 1024;
 pub const MAX_SSH_STDERR_CHARS: usize = 4_000;
 pub const MAX_INCLUDE_DEPTH: usize = 16;
+const READER_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedSshHost {
@@ -597,28 +600,35 @@ fn wildcard_match(pattern: &str, text: &str, case_insensitive: bool) -> bool {
     pi == pat.len()
 }
 
-fn run_command_with_timeout(
+pub fn run_command_with_timeout(
     mut cmd: Command,
     program: &str,
     timeout: Duration,
 ) -> Result<(String, String), SshError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn()?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stdout_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let result = match stdout_pipe {
+            Some(pipe) => read_capped_stdout(pipe, MAX_SSH_STDOUT_BYTES),
+            None => (String::new(), false),
+        };
+        let _ = stdout_tx.send(result);
     });
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let result = match stderr_pipe {
+            Some(pipe) => read_rolling_tail(pipe, MAX_SSH_STDERR_BYTES),
+            None => String::new(),
+        };
+        let _ = stderr_tx.send(result);
     });
 
     let deadline = Instant::now() + timeout;
@@ -626,10 +636,11 @@ fn run_command_with_timeout(
         match child.try_wait()? {
             Some(exit) => break exit,
             None if Instant::now() >= deadline => {
+                kill_child_process_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_handle.join();
-                let stderr = stderr_handle.join().unwrap_or_default();
+                let _ = stdout_rx.recv_timeout(READER_JOIN_TIMEOUT);
+                let stderr = stderr_rx.recv_timeout(READER_JOIN_TIMEOUT).unwrap_or_default();
                 return Err(SshError::CommandTimedOut {
                     program: program.to_owned(),
                     timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
@@ -640,8 +651,10 @@ fn run_command_with_timeout(
         }
     };
 
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    let (stdout, stdout_truncated) = stdout_rx
+        .recv_timeout(READER_JOIN_TIMEOUT)
+        .unwrap_or_default();
+    let stderr = stderr_rx.recv_timeout(READER_JOIN_TIMEOUT).unwrap_or_default();
     if !status.success() {
         return Err(SshError::CommandFailed {
             program: program.to_owned(),
@@ -649,7 +662,75 @@ fn run_command_with_timeout(
             stderr_tail: preserve_stderr_tail(&stderr, MAX_SSH_STDERR_CHARS),
         });
     }
+    if stdout_truncated {
+        return Err(SshError::CommandFailed {
+            program: program.to_owned(),
+            status: status.code(),
+            stderr_tail: format!("stdout exceeded {MAX_SSH_STDOUT_BYTES} bytes"),
+        });
+    }
     Ok((stdout, stderr))
+}
+
+fn kill_child_process_group(pid: u32) {
+    #[cfg(unix)]
+    if pid > 0
+        && let Ok(pgid) = i32::try_from(pid)
+    {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn read_capped_stdout(mut pipe: impl Read, max_bytes: usize) -> (String, bool) {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = max_bytes.saturating_sub(out.len());
+                if room > 0 {
+                    out.extend_from_slice(&buf[..n.min(room)]);
+                }
+                if n > room {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (String::from_utf8_lossy(&out).into_owned(), truncated)
+}
+
+fn read_rolling_tail(mut pipe: impl Read, max_bytes: usize) -> String {
+    let mut tail = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if n >= max_bytes {
+                    tail.clear();
+                    tail.extend_from_slice(&buf[n - max_bytes..n]);
+                } else {
+                    let overflow = (tail.len() + n).saturating_sub(max_bytes);
+                    if overflow > 0 {
+                        tail.drain(..overflow);
+                    }
+                    tail.extend_from_slice(&buf[..n]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&tail).into_owned()
 }
 
 #[cfg(test)]
@@ -860,5 +941,41 @@ Match host ignored-match
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_kills_process_group_and_bounds_output() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "(sleep 30) & echo partial >&2; sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let start = Instant::now();
+        let err = run_command_with_timeout(cmd, "sh", Duration::from_millis(150)).unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timeout must not block waiting on descendant pipe holders"
+        );
+        assert!(
+            matches!(err, SshError::CommandTimedOut { ref stderr_tail, .. } if stderr_tail.contains("partial")),
+            "expected CommandTimedOut with stderr tail, got {err:?}"
+        );
+
+        let mut big_cmd = Command::new("sh");
+        big_cmd
+            .args([
+                "-c",
+                "dd if=/dev/zero bs=65536 count=70 2>/dev/null | tr '\\0' 'a'",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let big_err = run_command_with_timeout(big_cmd, "sh", Duration::from_secs(5)).unwrap_err();
+        assert!(
+            matches!(big_err, SshError::CommandFailed { ref stderr_tail, .. } if stderr_tail.contains("exceeded")),
+            "expected stdout cap rejection, got {big_err:?}"
+        );
     }
 }

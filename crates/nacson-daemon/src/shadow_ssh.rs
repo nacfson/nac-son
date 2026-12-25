@@ -202,20 +202,18 @@ fn run_reference_ssh_g(alias: &str, config_path: Option<&Path>) -> Option<Value>
     if let Some(path) = config_path {
         cmd.arg("-F").arg(path);
     }
-    let output = cmd
-        .arg("-G")
+    cmd.arg("-G")
         .arg("--")
         .arg(alias)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+        .stderr(Stdio::null());
+    let (stdout, _stderr) = nacson_ssh::ssh_config::run_command_with_timeout(
+        cmd,
+        "ssh",
+        nacson_ssh::DEFAULT_SSH_COMMAND_TIMEOUT,
+    )
+    .ok()?;
     let mut raw: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for line in stdout.lines() {
         let trimmed = line.trim();

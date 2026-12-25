@@ -211,10 +211,9 @@ impl DaemonState {
             return Ok(HistoryLookup::Found(cached));
         }
 
-        // Only cache cursors <= last_seq captured before the query so every row < cursor is committed and immutable.
         let cacheable = before_seq.is_some_and(|cursor| {
             self.local_thread_last_seq(thread_id)
-                .is_some_and(|last_seq| cursor.0 <= last_seq.0)
+                .is_some_and(|last_seq| is_immutable_history_cursor(cursor, last_seq))
         });
 
         match self.store.history_page_snapshot(thread_id, before_seq) {
@@ -243,7 +242,7 @@ impl DaemonState {
         page: &TimelinePage,
         before_seq: Option<SeqCursor>,
     ) -> Result<(), DaemonError> {
-        let payload = PrebuiltPayload::build(page)?;
+        let payload = PrebuiltPayload::build_with_etag(page, page.history_etag.clone())?;
         self.remote_history
             .insert((page.thread_ref.clone(), before_seq), payload);
         Ok(())
@@ -609,6 +608,10 @@ fn load_worktree_paths(db_path: &Path) -> Result<HashMap<ThreadId, PathBuf>, Dae
         }
     }
     Ok(out)
+}
+
+fn is_immutable_history_cursor(cursor: SeqCursor, last_seq: SeqCursor) -> bool {
+    cursor.0 <= last_seq.0
 }
 
 fn bucket_rank(bucket: ShelfBucket) -> u8 {

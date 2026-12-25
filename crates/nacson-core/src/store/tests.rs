@@ -890,11 +890,92 @@ fn subscribe_deltas_bounds_replay_to_newest_1000_events_in_ascending_order() {
     }
     conn.execute_batch("COMMIT").unwrap();
 
-    let (replayed, _rx) = store.subscribe_deltas(SeqCursor(0));
+    let (replayed, truncated, _rx) = store.subscribe_deltas_checked(SeqCursor(0)).unwrap();
+    assert!(truncated);
     assert_eq!(replayed.len(), MAX_DELTA_REPLAY_EVENTS);
     assert_eq!(replayed.first().unwrap().seq, SeqCursor(51));
     assert_eq!(replayed.last().unwrap().seq, SeqCursor(total_events));
     assert!(replayed.windows(2).all(|w| w[0].seq < w[1].seq));
+
+    let (exact, exact_truncated, _rx) = store.subscribe_deltas_checked(SeqCursor(50)).unwrap();
+    assert!(!exact_truncated);
+    assert_eq!(exact.len(), MAX_DELTA_REPLAY_EVENTS);
+    assert_eq!(exact.first().unwrap().seq, SeqCursor(51));
+    assert_eq!(exact.last().unwrap().seq, SeqCursor(total_events));
+}
+
+#[test]
+fn handoff_rotation_emits_active_run_snooze_and_gate_clearing_deltas() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(&dir.path().join("state.db"), EnvironmentId::local()).unwrap();
+    let bot_id = ThreadId::from("bot-rot");
+    store
+        .apply(CoreCommand::CreateThread {
+            thread_id: bot_id.clone(),
+            title: "@rot".into(),
+            kind: bot_kind("rot", 100_000),
+            provenance: None,
+            pinned: true,
+        })
+        .unwrap();
+    let child_id = ThreadId::from("wt-rot-child");
+    create_worktree(
+        &store,
+        dir.path(),
+        &child_id,
+        "feat/rot-child",
+        Some(Provenance {
+            parent_thread: GlobalThreadRef::new(EnvironmentId::local(), bot_id.clone()),
+            trigger_source: TriggerSource::Operator,
+            root_dispatch_id: DispatchId::from("dp-rot"),
+        }),
+    );
+    store
+        .apply(CoreCommand::SetActiveRun {
+            thread_id: bot_id.clone(),
+            run_id: Some(RunId::from("run-bot")),
+        })
+        .unwrap();
+    store
+        .apply(CoreCommand::SnoozeThread {
+            thread_id: bot_id.clone(),
+            snoozed: true,
+        })
+        .unwrap();
+    store
+        .apply(CoreCommand::RequestGate {
+            thread_id: bot_id.clone(),
+            gate_id: "g-alpha".into(),
+            question: "ok?".into(),
+        })
+        .unwrap();
+    let (_, mut rx) = store.subscribe_deltas(SeqCursor(0));
+
+    store
+        .apply(CoreCommand::RecordTokenUsage {
+            thread_id: bot_id.clone(),
+            tokens_used: 100_000,
+        })
+        .unwrap();
+
+    let events = drain_broadcast(&mut rx);
+    let old_events: Vec<&TimelineEventBody> = events
+        .iter()
+        .filter(|e| e.thread_ref.thread_id == bot_id)
+        .map(|e| &e.body)
+        .collect();
+    assert!(old_events.iter().any(|b| matches!(b, TimelineEventBody::ActiveRunChanged { run_id: None })));
+    assert!(old_events.iter().any(|b| matches!(b, TimelineEventBody::SnoozedChanged { snoozed: false })));
+    assert!(old_events.iter().any(|b| matches!(
+        b,
+        TimelineEventBody::GateResolved {
+            gate_id,
+            approved: false,
+            answer: None
+        } if gate_id == "g-alpha"
+    )));
+    assert!(old_events.iter().any(|b| matches!(b, TimelineEventBody::PinnedChanged { pinned: false })));
+    assert!(old_events.iter().any(|b| matches!(b, TimelineEventBody::Settled)));
 }
 
 #[test]

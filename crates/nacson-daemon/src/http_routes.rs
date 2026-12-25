@@ -176,19 +176,38 @@ async fn events_ws(
             );
         }
     };
-    // Subscribe before completing the upgrade so events emitted during the handshake are not missed.
-    let (replay, rx) = state.store.subscribe_deltas(SeqCursor(since));
+    let (replay, truncated, rx) = match state.store.subscribe_deltas_checked(SeqCursor(since)) {
+        Ok(sub) => sub,
+        Err(err) => {
+            return no_store_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "ok": false, "error": err.to_string() }),
+            );
+        }
+    };
     let shutdown_rx = state.shutdown_rx.clone();
-    ws.on_upgrade(move |socket| handle_ws_stream(socket, since, replay, rx, shutdown_rx))
+    ws.on_upgrade(move |socket| {
+        handle_ws_stream(socket, since, replay, truncated, rx, shutdown_rx)
+    })
 }
 
 async fn handle_ws_stream(
     mut socket: WebSocket,
     since: u64,
     replay: Vec<TimelineEvent>,
+    truncated: bool,
     mut rx: broadcast::Receiver<TimelineEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    if truncated {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code: WS_CLOSE_TRY_AGAIN_LATER,
+                reason: Utf8Bytes::from_static("replay_truncated:resync_required"),
+            })))
+            .await;
+        return;
+    }
     let mut last_sent_seq = since;
     for event in replay {
         if event.seq.0 <= last_sent_seq {

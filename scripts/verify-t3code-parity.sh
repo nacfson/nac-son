@@ -39,3 +39,5 @@ if [[ "${FILE_INFO}" != *"ELF 64-bit"* ]] || [[ "${FILE_INFO}" != *"x86-64"* ]] 
     echo "expected static ELF 64-bit x86-64 musl binary, got: ${FILE_INFO}" >&2
     exit 1
 fi
+"${MUSL_BIN}" --help >/dev/null
+"${MUSL_BIN}" --shadow-ssh-config-check

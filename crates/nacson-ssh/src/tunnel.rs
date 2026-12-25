@@ -512,7 +512,6 @@ mod tests {
         assert_eq!(supervisor.state().await, TunnelState::Online);
         assert_eq!(supervisor.generation().await, 1);
 
-        // Second probe while healthy reuses the live forward without respawning.
         supervisor.mark_unverified_and_probe().await.unwrap();
         assert_eq!(spawner.attempts.load(Ordering::SeqCst), 2);
         assert_eq!(supervisor.generation().await, 1);

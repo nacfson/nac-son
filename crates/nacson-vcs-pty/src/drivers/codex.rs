@@ -337,6 +337,35 @@ pub fn resolve_native_codex_binary(binary: &str) -> PathBuf {
     PathBuf::from(binary)
 }
 
+pub fn resolve_native_codex_binary_strict(binary: &str) -> Result<PathBuf, DriverError> {
+    let resolved = resolve_native_codex_binary(binary);
+    let candidate = Path::new(binary);
+    let check_path = if candidate.components().count() == 1 && resolved == candidate {
+        match find_executable_in_path(binary) {
+            Some(found) => found,
+            None => {
+                return Err(DriverError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("codex binary not found in absolute PATH entries: {binary}"),
+                )));
+            }
+        }
+    } else {
+        resolved.clone()
+    };
+
+    if check_path.is_file() && !is_executable_native_binary(&check_path) {
+        return Err(DriverError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "refusing non-ELF script wrapper for codex; native ELF binary required: {}",
+                check_path.display()
+            ),
+        )));
+    }
+    Ok(resolved)
+}
+
 fn find_native_codex_in_pkg(pkg_root: &Path) -> Option<PathBuf> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let (platform_pkg, triples): (&str, &[&str]) = (
@@ -384,7 +413,14 @@ fn find_native_codex_in_pkg(pkg_root: &Path) -> Option<PathBuf> {
 
 fn find_executable_in_path(binary: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    find_executable_in_path_var(binary, &path_var)
+}
+
+fn find_executable_in_path_var(binary: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(binary);
         if is_executable_file(&candidate) {
             return Some(candidate);
@@ -521,5 +557,44 @@ mod tests {
         let regular = bad_dir.path().join("my-codex");
         write_exec(&regular, b"\x7fELFdirect");
         assert_eq!(resolve_native_codex_binary(regular.to_str().unwrap()), regular);
+    }
+
+    #[test]
+    fn find_executable_in_path_skips_empty_and_relative_segments() {
+        let dir = tempdir().unwrap();
+        let abs_dir = dir.path().join("abs-bin");
+        let abs_bin = abs_dir.join("codex");
+        write_exec(&abs_bin, b"\x7fELFabs");
+
+        let only_unsafe = std::ffi::OsString::from(":.:relative/bin");
+        assert_eq!(find_executable_in_path_var("codex", &only_unsafe), None);
+
+        let mixed = std::env::join_paths([
+            std::path::PathBuf::from(""),
+            std::path::PathBuf::from("."),
+            std::path::PathBuf::from("relative/bin"),
+            abs_dir,
+        ])
+        .unwrap();
+        assert_eq!(find_executable_in_path_var("codex", &mixed), Some(abs_bin));
+    }
+
+    #[tokio::test]
+    async fn codex_spawn_turn_rejects_non_elf_script_wrapper() {
+        use crate::drivers::{AgentProviderDriver, CodexAppServerDriver};
+
+        let dir = tempdir().unwrap();
+        let wrapper = dir.path().join("codex/bin/codex.js");
+        write_exec(&wrapper, b"#!/usr/bin/env node\nconsole.log('nope');\n");
+        let driver = CodexAppServerDriver::new(wrapper.to_str().unwrap());
+        let (tx, _rx) = mpsc::channel(4);
+        let err = match driver.spawn_turn(dir.path(), "hi", tx).await {
+            Ok(_) => panic!("expected non-ELF codex.js wrapper to be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, DriverError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData),
+            "expected InvalidData error for non-ELF codex.js, got {err:?}"
+        );
     }
 }

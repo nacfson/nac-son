@@ -4,6 +4,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use nacson_core::CoreCommand;
 use nacson_proto::{
@@ -21,6 +22,14 @@ use tokio::sync::watch;
 use crate::{DaemonError, DaemonState};
 
 pub const MAX_UNIX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+pub(crate) fn accept_error_backoff(err: &std::io::Error) -> Option<Duration> {
+    match err.kind() {
+        ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::WouldBlock => None,
+        _ => Some(ACCEPT_ERROR_BACKOFF),
+    }
+}
 
 pub(crate) struct BoundUnixSocket {
     listener: Option<UnixListener>,
@@ -213,7 +222,19 @@ pub(crate) async fn serve_unix_rpc(
                         handle_client(stream, client_state, client_shutdown).await;
                     });
                 }
-                Err(_) => break,
+                Err(err) => {
+                    if let Some(delay) = accept_error_backoff(&err) {
+                        tokio::select! {
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                    continue;
+                }
             },
             Some(_) = clients.join_next(), if !clients.is_empty() => {}
         }
@@ -279,7 +300,24 @@ async fn stream_deltas(
     since: SeqCursor,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
-    let (replay, mut rx) = state.store.subscribe_deltas(since);
+    let (replay, truncated, mut rx) = match state.store.subscribe_deltas_checked(since) {
+        Ok(sub) => sub,
+        Err(err) => {
+            let _ = write_frame(stream, &RpcResponse::Error(RpcError::Internal(err.to_string())))
+                .await;
+            return;
+        }
+    };
+    if truncated {
+        let _ = write_frame(
+            stream,
+            &RpcResponse::Error(RpcError::InvalidRequest(
+                "delta cursor older than 1000-event replay window; resync required".into(),
+            )),
+        )
+        .await;
+        return;
+    }
     let mut last_sent_seq = replay.last().map_or(since.0, |e| e.seq.0);
     if write_frame(stream, &RpcResponse::Deltas { events: replay })
         .await
@@ -718,5 +756,35 @@ pub struct DeltaStream {
 impl DeltaStream {
     pub async fn next_event(&mut self) -> Result<Option<TimelineEvent>, DaemonError> {
         read_typed_frame(&mut self.stream).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_error_backoff_retries_transient_errors_immediately_and_backs_off_resource_errors() {
+        for kind in [
+            ErrorKind::Interrupted,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::WouldBlock,
+        ] {
+            let err = std::io::Error::from(kind);
+            assert_eq!(accept_error_backoff(&err), None, "expected immediate retry for {kind:?}");
+        }
+
+        for err in [
+            std::io::Error::from(ErrorKind::OutOfMemory),
+            std::io::Error::from_raw_os_error(libc::EMFILE),
+            std::io::Error::from_raw_os_error(libc::ENFILE),
+            std::io::Error::from_raw_os_error(libc::ENOBUFS),
+        ] {
+            assert_eq!(
+                accept_error_backoff(&err),
+                Some(Duration::from_millis(50)),
+                "expected 50ms backoff for {err:?}"
+            );
+        }
     }
 }

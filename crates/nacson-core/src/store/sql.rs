@@ -15,6 +15,7 @@ pub(super) fn init_schema(conn: &Connection) -> Result<(), CoreError> {
     // execute_batch discards the row returned by PRAGMA journal_mode = WAL.
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
+         PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;
          PRAGMA synchronous = NORMAL;
 
@@ -218,13 +219,14 @@ pub(super) fn load_history_page(
     hasher.update(&serde_json::to_vec(&events)?);
     let history_etag = Etag::from_hash_hex(hasher.finalize().to_hex().as_str());
 
+    let etag = history_etag.clone();
     let page = TimelinePage {
         thread_ref,
         events,
         next_before_seq,
         history_etag,
     };
-    Ok(PrebuiltPayload::build(&page)?)
+    Ok(PrebuiltPayload::build_with_etag(&page, etag)?)
 }
 
 pub(super) fn load_events_after(
@@ -232,8 +234,8 @@ pub(super) fn load_events_after(
     env_id: &EnvironmentId,
     since: SeqCursor,
     limit: usize,
-) -> Result<Vec<TimelineEvent>, CoreError> {
-    let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+) -> Result<(Vec<TimelineEvent>, bool), CoreError> {
+    let sql_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare(
         "SELECT seq, thread_id, timestamp_ms, body_json
          FROM events
@@ -250,6 +252,10 @@ pub(super) fn load_events_after(
         ))
     })?;
     let mut raw_rows = rows.collect::<Result<Vec<_>, _>>()?;
+    let truncated = raw_rows.len() > limit;
+    if truncated {
+        raw_rows.truncate(limit);
+    }
     raw_rows.reverse();
 
     let mut events = Vec::with_capacity(raw_rows.len());
@@ -261,7 +267,7 @@ pub(super) fn load_events_after(
             body: serde_json::from_str(&body_json)?,
         });
     }
-    Ok(events)
+    Ok((events, truncated))
 }
 
 pub(super) fn load_prompt_mentions(

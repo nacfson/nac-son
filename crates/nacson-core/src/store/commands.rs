@@ -373,13 +373,13 @@ fn rotate_bot_session(
         .collect();
     active_children.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
 
+    let had_active_run = old_rec.active_run_id.take().is_some();
+    let was_snoozed = std::mem::replace(&mut old_rec.snoozed, false);
+    let cleared_gates: Vec<String> = std::mem::take(&mut old_rec.open_gates).into_keys().collect();
     old_rec.settled = true;
     old_rec.pinned = false;
-    old_rec.active_run_id = None;
-    old_rec.snoozed = false;
     old_rec.unread_result = false;
     old_rec.failed = false;
-    old_rec.open_gates.clear();
     sql::delete_all_gates(ctx.tx, &thread_id)?;
 
     ctx.append(
@@ -392,6 +392,28 @@ fn rotate_bot_session(
         ctx.append(
             &thread_id,
             TimelineEventBody::PinnedChanged { pinned: false },
+        )?;
+    }
+    if had_active_run {
+        ctx.append(
+            &thread_id,
+            TimelineEventBody::ActiveRunChanged { run_id: None },
+        )?;
+    }
+    if was_snoozed {
+        ctx.append(
+            &thread_id,
+            TimelineEventBody::SnoozedChanged { snoozed: false },
+        )?;
+    }
+    for gate_id in cleared_gates {
+        ctx.append(
+            &thread_id,
+            TimelineEventBody::GateResolved {
+                gate_id,
+                approved: false,
+                answer: None,
+            },
         )?;
     }
     let new_bucket = old_rec.bucket();
@@ -454,6 +476,7 @@ fn rotate_bot_session(
             prov.parent_thread = succ_global.clone();
         }
         sql::update_thread(ctx.tx, &child)?;
+        ctx.touched_pages.push(child.thread_id.clone());
         ctx.updated_threads.push(child);
     }
 

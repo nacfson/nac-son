@@ -54,6 +54,17 @@ pub struct PrebuiltPayload {
 
 impl PrebuiltPayload {
     pub fn build<T: Serialize>(value: &T) -> Result<Arc<Self>, SnapshotError> {
+        Self::build_inner(value, None)
+    }
+
+    pub fn build_with_etag<T: Serialize>(value: &T, etag: Etag) -> Result<Arc<Self>, SnapshotError> {
+        Self::build_inner(value, Some(etag))
+    }
+
+    fn build_inner<T: Serialize>(
+        value: &T,
+        explicit_etag: Option<Etag>,
+    ) -> Result<Arc<Self>, SnapshotError> {
         let postcard_bytes = Bytes::from(postcard::to_allocvec(value)?);
         let json_bytes = Bytes::from(serde_json::to_vec(value)?);
 
@@ -79,7 +90,8 @@ impl PrebuiltPayload {
             }
         })?);
 
-        let etag = Etag::from_hash_hex(blake3::hash(&json_bytes).to_hex().as_str());
+        let etag = explicit_etag
+            .unwrap_or_else(|| Etag::from_hash_hex(blake3::hash(&json_bytes).to_hex().as_str()));
 
         Ok(Arc::new(Self {
             postcard_bytes,

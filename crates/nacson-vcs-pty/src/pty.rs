@@ -191,17 +191,16 @@ impl PtySessionHandle {
     }
 
     pub fn close(&self) {
-        // Always reap child even if the reader thread already marked closed on EOF.
         self.shared.closed.store(true, Ordering::Release);
         {
-            let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            writer.take();
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
         }
+        self.shared.notify.notify_waiters();
         {
             let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mut proc) = child.take() {
-                let _ = proc.kill();
-                let _ = proc.wait();
+            if let Some(proc) = child.take() {
+                reap_child_process(proc);
             }
         }
         {
@@ -209,16 +208,20 @@ impl PtySessionHandle {
             master.take();
         }
         {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.closed = true;
+            let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            writer.take();
         }
-        self.shared.notify.notify_waiters();
         let _ = self
             .reader_thread
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
     }
+}
+
+fn reap_child_process(mut proc: Box<dyn Child + Send + Sync>) {
+    let _ = proc.kill();
+    let _ = proc.wait();
 }
 
 impl Drop for PtySessionHandle {
@@ -241,9 +244,8 @@ impl ChildReapGuard {
 
 impl Drop for ChildReapGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = self.0.take() {
+            reap_child_process(child);
         }
     }
 }
@@ -553,5 +555,97 @@ mod tests {
             std::future::Future::poll(done.as_mut(), &mut cx),
             std::task::Poll::Ready(None)
         );
+    }
+
+    #[test]
+    fn close_reaps_child_without_waiting_for_blocked_writer_lock() {
+        struct SignallingKillChild {
+            kills: Arc<std::sync::atomic::AtomicUsize>,
+            waits: Arc<std::sync::atomic::AtomicUsize>,
+            release_writer: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl std::fmt::Debug for SignallingKillChild {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("SignallingKillChild").finish()
+            }
+        }
+
+        impl portable_pty::ChildKiller for SignallingKillChild {
+            fn kill(&mut self) -> std::io::Result<()> {
+                self.kills.fetch_add(1, Ordering::Relaxed);
+                self.release_writer.store(true, Ordering::Release);
+                Ok(())
+            }
+
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(Self {
+                    kills: Arc::clone(&self.kills),
+                    waits: Arc::clone(&self.waits),
+                    release_writer: Arc::clone(&self.release_writer),
+                })
+            }
+        }
+
+        impl Child for SignallingKillChild {
+            fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+                Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
+            }
+
+            fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+                self.waits.fetch_add(1, Ordering::Relaxed);
+                Ok(portable_pty::ExitStatus::with_exit_code(0))
+            }
+
+            fn process_id(&self) -> Option<u32> {
+                None
+            }
+        }
+
+        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release_writer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shared = Arc::new(PtyShared {
+            state: Mutex::new(PtyBufferState {
+                ring: PtyRingBuffer::new(PTY_RING_BUFFER_BYTES),
+                pending: PtyRingBuffer::new(PTY_RING_BUFFER_BYTES),
+                closed: false,
+            }),
+            credits: AtomicU32::new(0),
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
+        let session = Arc::new(PtySessionHandle {
+            shared,
+            master: Mutex::new(None),
+            writer: Mutex::new(Some(Box::new(std::io::sink()))),
+            child: Mutex::new(Some(Box::new(SignallingKillChild {
+                kills: Arc::clone(&kills),
+                waits: Arc::clone(&waits),
+                release_writer: Arc::clone(&release_writer),
+            }))),
+            reader_thread: Mutex::new(None),
+        });
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let writer_holder = Arc::clone(&session);
+        let release_flag = Arc::clone(&release_writer);
+        let holder_thread = std::thread::spawn(move || {
+            let _guard = writer_holder.writer.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !release_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        locked_rx.recv().unwrap();
+
+        session.close();
+        holder_thread.join().unwrap();
+
+        assert!(session.is_closed());
+        assert_eq!(kills.load(Ordering::Relaxed), 1);
+        assert_eq!(waits.load(Ordering::Relaxed), 1);
+        assert!(release_writer.load(Ordering::Acquire));
     }
 }

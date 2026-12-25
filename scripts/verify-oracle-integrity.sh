@@ -20,7 +20,7 @@ case "$1" in
         exec cargo run --quiet --manifest-path "${REPO_ROOT}/Cargo.toml" \
             -p nacson-oracle --bin nacson-oracle-manifest -- \
             seal --manifest "${MANIFEST}" --root "${REPO_ROOT}" \
-            docs/superpowers/verification/regression-rules.md tests/oracle_corpus
+            docs/superpowers/verification/regression-rules.md docs/superpowers/verification/regression-rules-phase1.md tests/oracle_corpus
         ;;
     --check)
         exec cargo run --quiet --manifest-path "${REPO_ROOT}/Cargo.toml" \

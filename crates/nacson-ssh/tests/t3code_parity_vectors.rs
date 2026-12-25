@@ -752,17 +752,23 @@ fn dropped_explicit_directive_in_discovery_produces_diff_fingerprint() {
 #[test]
 fn seeded_negative_controls() {
     let tmp = tempdir().unwrap();
+    assert_seeded_bug_1_corpus_mutation(tmp.path());
+    assert_seeded_bug_2_divergent_window_etag();
+    assert_seeded_bug_3_recycled_launch_lock_pid(tmp.path());
+    assert_seeded_bug_4_unquoted_identity_space(tmp.path());
+}
 
-    // Seeded bug 1: mutated corpus vector caught by manifest blake3 check and structural diff.
-    let corpus_dir = tmp.path().join("tests/oracle_corpus");
+fn assert_seeded_bug_1_corpus_mutation(root: &Path) {
+    let corpus_dir = root.join("tests/oracle_corpus");
     fs::create_dir_all(&corpus_dir).unwrap();
     let vector_path = corpus_dir.join("t3code_ssh_vectors.json");
-    let manifest_path = tmp.path().join("docs/superpowers/verification/oracle-manifest.blake3");
-    let original_bytes =
-        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/oracle_corpus/t3code_ssh_vectors.json"))
-            .unwrap();
+    let manifest_path = root.join("docs/superpowers/verification/oracle-manifest.blake3");
+    let original_bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/oracle_corpus/t3code_ssh_vectors.json"),
+    )
+    .unwrap();
     fs::write(&vector_path, &original_bytes).unwrap();
-    seal_oracle_manifest(&manifest_path, tmp.path(), &["tests/oracle_corpus"]).unwrap();
+    seal_oracle_manifest(&manifest_path, root, &["tests/oracle_corpus"]).unwrap();
 
     let mut mutated_json: Value = serde_json::from_slice(&original_bytes).unwrap();
     mutated_json["cases"][0]["expected"]["hosts"][0]["port"] = json!(65535);
@@ -770,7 +776,7 @@ fn seeded_negative_controls() {
     fs::write(&vector_path, &mutated_bytes).unwrap();
     assert!(
         matches!(
-            verify_oracle_manifest(&manifest_path, tmp.path()),
+            verify_oracle_manifest(&manifest_path, root),
             Err(ManifestError::HashMismatch { .. })
         ),
         "seeded bug 1 missed: manifest failed to catch mutated corpus vector"
@@ -785,8 +791,9 @@ fn seeded_negative_controls() {
         !diffs.is_empty(),
         "seeded bug 1 missed: fingerprint_structural_diff returned empty on mutated vector"
     );
+}
 
-    // Seeded bug 2: divergent history/summary window sharing the same SeqCursor caught by blake3 ETag.
+fn assert_seeded_bug_2_divergent_window_etag() {
     let window_a = [build_summary("local", "th-42", "window-alpha", 42)];
     let window_b = [build_summary("local", "th-42", "window-beta", 42)];
     assert_eq!(window_a[0].last_seq, window_b[0].last_seq);
@@ -795,9 +802,10 @@ fn seeded_negative_controls() {
         PeerLinkRegistry::linked_snapshot_hash(&window_b),
         "seeded bug 2 missed: divergent summary windows at equal SeqCursor collided"
     );
+}
 
-    // Seeded bug 3: recycled .launch.lock PID (same pid, mutated boot_id or proc_start_ticks).
-    let lock_path = tmp.path().join("state/.launch.lock");
+fn assert_seeded_bug_3_recycled_launch_lock_pid(root: &Path) {
+    let lock_path = root.join("state/.launch.lock");
     let stale = LaunchLockRecord {
         pid: 4242,
         boot_id: "boot-a".into(),
@@ -824,9 +832,10 @@ fn seeded_negative_controls() {
         LockAcquireOutcome::Acquired,
         "seeded bug 3 missed: recycled launch lock PID was not reclaimed"
     );
+}
 
-    // Seeded bug 4: unquoted space in IdentityFile path must be rejected by both discovery and ssh -G.
-    let bad_ssh_dir = tmp.path().join("bad_ssh");
+fn assert_seeded_bug_4_unquoted_identity_space(root: &Path) {
+    let bad_ssh_dir = root.join("bad_ssh");
     fs::create_dir_all(&bad_ssh_dir).unwrap();
     let bad_cfg = bad_ssh_dir.join("config");
     fs::write(

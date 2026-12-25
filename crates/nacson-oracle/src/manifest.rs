@@ -65,7 +65,6 @@ pub fn seal_oracle_manifest(
     let (existing_content, existing_entries) = match fs::read_to_string(manifest_path) {
         Ok(content) => {
             let entries = parse_manifest(&content)?;
-            // Existing sealed entries must stay intact before any new path is appended.
             verify_entries(&entries, root)?;
             (content, entries)
         }
@@ -158,7 +157,6 @@ pub fn self_test_tamper_gate() -> Result<(), ManifestError> {
     }
     verify_oracle_manifest(&manifest, dir.path())?;
 
-    // Flip 1 byte in the sealed corpus file and confirm both check and seal fail.
     fs::write(&corpus, "{\"vector\":2,\"ok\":true}\n").map_err(|source| ManifestError::Io {
         path: corpus.clone(),
         source,

@@ -38,7 +38,6 @@ async fn two_nacsond_nodes_sync_summaries_honor_etag_304_and_enforce_0600_socket
     let sock_mode = std::fs::metadata(dir_a.path().join("nacsond.sock")).unwrap().permissions().mode() & 0o777;
     assert_eq!(sock_mode, 0o600);
 
-    // Health probe always sets no-store and ignores If-None-Match.
     let health = loopback_client()
         .get(format!("http://127.0.0.1:{}/api/health", remote_b.loopback_port()))
         .header("If-None-Match", "*")
@@ -46,7 +45,6 @@ async fn two_nacsond_nodes_sync_summaries_honor_etag_304_and_enforce_0600_socket
     assert_eq!(health.status(), 200);
     assert_eq!(health.headers().get("cache-control").unwrap(), "no-store");
 
-    // Pair local_a -> remote_b, create thread on remote_b, verify local_a mirrors summary and 304 ETag hit.
     local_a.attach_loopback_peer("zotDebian", remote_b.loopback_port(), remote_b.issue_pair_token()).await.unwrap();
     remote_b.create_test_thread("wt-remote-1", "feat/ssh-port").await.unwrap();
     local_a.sync_once().await.unwrap();
@@ -121,6 +119,16 @@ async fn history_endpoint_negotiates_gzip_zstd_and_multi_etag_304_and_returns_40
     let page: TimelinePage = serde_json::from_slice(&json_buf).unwrap();
     assert_eq!(page.thread_ref.thread_id.as_str(), "hist-1");
     assert_eq!(page.events.len(), 1);
+    assert_eq!(etag, page.history_etag.as_str());
+
+    let page_etag_304 = client
+        .get(&url)
+        .header("If-None-Match", page.history_etag.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page_etag_304.status(), 304);
+    assert!(page_etag_304.bytes().await.unwrap().is_empty());
 
     let zstd_resp = client
         .get(&url)
@@ -742,4 +750,89 @@ async fn read_ws_text_event(stream: &mut TcpStream) -> TimelineEvent {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn subscribe_deltas_truncation_closes_ws_1013_and_rejects_unix_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("nacsond.sock");
+    let node = DaemonHandle::start(DaemonConfig {
+        state_dir: dir.path().to_path_buf(),
+        socket_path: sock_path.clone(),
+        loopback_port: 0,
+        environment_id: EnvironmentId::local(),
+    })
+    .await
+    .unwrap();
+
+    node.create_test_thread("ws-trunc", "feat/ws-trunc").await.unwrap();
+
+    let db_path = dir.path().join("state.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch("BEGIN").unwrap();
+    for i in 2..=1_005i64 {
+        let body_json = serde_json::to_string(&nacson_proto::TimelineEventBody::PromptAppended {
+            text: format!("ev {i}"),
+            trigger_source: TriggerSource::Operator,
+        })
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events (thread_id, timestamp_ms, body_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["ws-trunc", i, body_json],
+        )
+        .unwrap();
+    }
+    conn.execute_batch("COMMIT").unwrap();
+    drop(conn);
+
+    let mut stream = TcpStream::connect(("127.0.0.1", node.loopback_port()))
+        .await
+        .unwrap();
+    let handshake = format!(
+        "GET /api/events/ws?since=0 HTTP/1.1\r\n\
+         Host: 127.0.0.1:{}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n",
+        node.loopback_port()
+    );
+    stream.write_all(handshake.as_bytes()).await.unwrap();
+    let mut header_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !header_buf.ends_with(b"\r\n\r\n") {
+        assert_eq!(stream.read(&mut byte).await.unwrap(), 1);
+        header_buf.push(byte[0]);
+        assert!(header_buf.len() < 8192);
+    }
+    let header_str = String::from_utf8(header_buf).unwrap();
+    assert!(header_str.starts_with("HTTP/1.1 101"), "unexpected handshake: {header_str}");
+
+    let (code, reason) = tokio::time::timeout(Duration::from_secs(2), async {
+        let b0 = stream.read_u8().await.unwrap();
+        let b1 = stream.read_u8().await.unwrap();
+        assert_eq!(b0 & 0x0f, 0x8, "expected websocket close frame");
+        assert_eq!(b1 & 0x80, 0, "server websocket frames must not be masked");
+        let len = (b1 & 0x7f) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.unwrap();
+        let code = u16::from_be_bytes([payload[0], payload[1]]);
+        let reason = String::from_utf8(payload[2..].to_vec()).unwrap();
+        (code, reason)
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 1013);
+    assert_eq!(reason, "replay_truncated:resync_required");
+
+    let rpc_err = match UnixRpcClient::subscribe_deltas(&sock_path, SeqCursor(0)).await {
+        Ok(_) => panic!("expected InvalidRequest error for truncated replay window"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(rpc_err, DaemonError::Rpc(RpcError::InvalidRequest(ref msg)) if msg.contains("resync required")),
+        "unexpected rpc error: {rpc_err:?}"
+    );
+
+    node.shutdown().await;
 }
