@@ -23,10 +23,44 @@ use crate::{DaemonError, DaemonState};
 pub const MAX_UNIX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) struct BoundUnixSocket {
+    listener: Option<UnixListener>,
+    path: PathBuf,
+    inode: Option<(u64, u64)>,
+    lock_file: Option<File>,
+}
+
+pub(crate) struct DisarmedUnixSocket {
     pub(crate) listener: UnixListener,
     pub(crate) path: PathBuf,
     pub(crate) inode: Option<(u64, u64)>,
-    pub(crate) _lock_file: File,
+    pub(crate) lock_file: File,
+}
+
+impl BoundUnixSocket {
+    pub(crate) fn into_disarmed_parts(mut self) -> DisarmedUnixSocket {
+        DisarmedUnixSocket {
+            listener: self
+                .listener
+                .take()
+                .expect("BoundUnixSocket listener must be present"),
+            path: std::mem::take(&mut self.path),
+            inode: self.inode.take(),
+            lock_file: self
+                .lock_file
+                .take()
+                .expect("BoundUnixSocket lock_file must be present"),
+        }
+    }
+}
+
+impl Drop for BoundUnixSocket {
+    fn drop(&mut self) {
+        if self.inode.is_some() {
+            let _ = self.listener.take();
+            cleanup_owned_socket(&self.path, self.inode.take());
+            let _ = self.lock_file.take();
+        }
+    }
 }
 
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), DaemonError> {
@@ -115,10 +149,10 @@ pub(crate) fn bind_unix_socket(socket_path: &Path) -> Result<BoundUnixSocket, Da
     };
 
     Ok(BoundUnixSocket {
-        listener,
+        listener: Some(listener),
         path: socket_path.to_path_buf(),
         inode: Some((meta.dev(), meta.ino())),
-        _lock_file: lock_file,
+        lock_file: Some(lock_file),
     })
 }
 

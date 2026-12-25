@@ -503,6 +503,221 @@ async fn daemon_cleans_stale_socket_and_rejects_live_socket_conflict() {
     assert!(!sock_path.exists(), "owned socket should be unlinked on shutdown");
 }
 
+#[tokio::test]
+async fn history_does_not_cache_future_before_seq_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = DaemonHandle::start(DaemonConfig {
+        state_dir: dir.path().to_path_buf(),
+        socket_path: dir.path().join("nacsond.sock"),
+        loopback_port: 0,
+        environment_id: EnvironmentId::local(),
+    })
+    .await
+    .unwrap();
+
+    node.create_test_thread("hist-future", "feat/future")
+        .await
+        .unwrap();
+
+    let client = loopback_client();
+    let url = format!(
+        "http://127.0.0.1:{}/api/threads/hist-future/history?before_seq=999999",
+        node.loopback_port()
+    );
+    let first_resp = client.get(&url).send().await.unwrap();
+    assert_eq!(first_resp.status(), 200);
+    let first_etag = first_resp
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let first_page: TimelinePage = serde_json::from_slice(&first_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(first_page.events.len(), 1);
+
+    let prompt_seq = match UnixRpcClient::send_command(
+        node.socket_path(),
+        &RpcCommand::AppendPrompt {
+            thread_ref: GlobalThreadRef::new(EnvironmentId::local(), ThreadId::from("hist-future")),
+            text: "after future cursor".into(),
+            trigger_source: TriggerSource::Operator,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        RpcResponse::Ack { seq } => seq,
+        other => panic!("expected Ack, got {other:?}"),
+    };
+    assert!(prompt_seq.0 < 999_999);
+
+    let second_resp = client.get(&url).send().await.unwrap();
+    assert_eq!(second_resp.status(), 200);
+    let second_etag = second_resp
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let second_page: TimelinePage = serde_json::from_slice(&second_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(
+        second_page.events.len(),
+        2,
+        "future before_seq cursor must not stay cached after new events arrive"
+    );
+    assert!(second_page.events.iter().any(|event| event.seq == prompt_seq));
+    assert_ne!(second_etag, first_etag);
+
+    node.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_cleans_unix_socket_when_startup_fails_after_bind() {
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("nacsond.sock");
+
+    let err = DaemonHandle::start(DaemonConfig {
+        state_dir: dir.path().to_path_buf(),
+        socket_path: sock_path.clone(),
+        loopback_port: occupied_port,
+        environment_id: EnvironmentId::local(),
+    })
+    .await
+    .err()
+    .expect("expected startup failure when loopback port is occupied");
+    assert!(matches!(err, DaemonError::Io(_)), "got {err:?}");
+    assert!(
+        !sock_path.exists(),
+        "unix socket must be cleaned up when startup fails after bind"
+    );
+    drop(occupied);
+}
+
+#[tokio::test]
+async fn remote_history_requires_env_on_thread_id_collision_and_validates_env_query() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let dir_local = tempfile::tempdir().unwrap();
+
+    let remote_a = DaemonHandle::start(DaemonConfig {
+        state_dir: dir_a.path().to_path_buf(),
+        socket_path: dir_a.path().join("nacsond.sock"),
+        loopback_port: 0,
+        environment_id: EnvironmentId::from("envA"),
+    })
+    .await
+    .unwrap();
+    let remote_b = DaemonHandle::start(DaemonConfig {
+        state_dir: dir_b.path().to_path_buf(),
+        socket_path: dir_b.path().join("nacsond.sock"),
+        loopback_port: 0,
+        environment_id: EnvironmentId::from("envB"),
+    })
+    .await
+    .unwrap();
+    let local = DaemonHandle::start(DaemonConfig {
+        state_dir: dir_local.path().to_path_buf(),
+        socket_path: dir_local.path().join("nacsond.sock"),
+        loopback_port: 0,
+        environment_id: EnvironmentId::local(),
+    })
+    .await
+    .unwrap();
+
+    remote_a.create_test_thread("shared-1", "feat/a").await.unwrap();
+    remote_b.create_test_thread("shared-1", "feat/b").await.unwrap();
+    let _ = UnixRpcClient::send_command(
+        remote_a.socket_path(),
+        &RpcCommand::AppendPrompt {
+            thread_ref: GlobalThreadRef::new(EnvironmentId::from("envA"), ThreadId::from("shared-1")),
+            text: "prompt from envA".into(),
+            trigger_source: TriggerSource::Operator,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = UnixRpcClient::send_command(
+        remote_b.socket_path(),
+        &RpcCommand::AppendPrompt {
+            thread_ref: GlobalThreadRef::new(EnvironmentId::from("envB"), ThreadId::from("shared-1")),
+            text: "prompt from envB".into(),
+            trigger_source: TriggerSource::Operator,
+        },
+    )
+    .await
+    .unwrap();
+
+    local
+        .attach_loopback_peer("envA", remote_a.loopback_port(), remote_a.issue_pair_token())
+        .await
+        .unwrap();
+    local
+        .attach_loopback_peer("envB", remote_b.loopback_port(), remote_b.issue_pair_token())
+        .await
+        .unwrap();
+
+    for env_name in ["envA", "envB"] {
+        let resp = UnixRpcClient::send_command(
+            local.socket_path(),
+            &RpcCommand::GetHistoryPage {
+                thread_ref: GlobalThreadRef::new(
+                    EnvironmentId::from(env_name),
+                    ThreadId::from("shared-1"),
+                ),
+                before_seq: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resp, RpcResponse::HistoryPage(_)), "got {resp:?}");
+    }
+
+    let client = loopback_client();
+    let base = format!(
+        "http://127.0.0.1:{}/api/threads/shared-1/history",
+        local.loopback_port()
+    );
+
+    let conflict = client.get(&base).send().await.unwrap();
+    assert_eq!(conflict.status(), 409);
+    assert_eq!(conflict.headers().get("cache-control").unwrap(), "no-store");
+
+    let env_a_resp = client.get(format!("{base}?env=envA")).send().await.unwrap();
+    assert_eq!(env_a_resp.status(), 200);
+    let page_a: TimelinePage = serde_json::from_slice(&env_a_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(page_a.thread_ref.environment_id.as_str(), "envA");
+    assert!(format!("{page_a:?}").contains("prompt from envA"));
+
+    let env_b_resp = client.get(format!("{base}?env=envB")).send().await.unwrap();
+    assert_eq!(env_b_resp.status(), 200);
+    let page_b: TimelinePage = serde_json::from_slice(&env_b_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(page_b.thread_ref.environment_id.as_str(), "envB");
+    assert!(format!("{page_b:?}").contains("prompt from envB"));
+
+    for bad_query in ["?env=", "?env", "?env=envA&env=envB"] {
+        let resp = client.get(format!("{base}{bad_query}")).send().await.unwrap();
+        assert_eq!(resp.status(), 400, "expected 400 for {bad_query}");
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+    }
+
+    let local_only = client.get(format!("{base}?env=local")).send().await.unwrap();
+    assert_eq!(local_only.status(), 404);
+    assert_eq!(local_only.headers().get("cache-control").unwrap(), "no-store");
+
+    let missing_env = client.get(format!("{base}?env=envC")).send().await.unwrap();
+    assert_eq!(missing_env.status(), 404);
+    assert_eq!(missing_env.headers().get("cache-control").unwrap(), "no-store");
+
+    local.shutdown().await;
+    remote_a.shutdown().await;
+    remote_b.shutdown().await;
+}
+
 async fn read_ws_text_event(stream: &mut TcpStream) -> TimelineEvent {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {

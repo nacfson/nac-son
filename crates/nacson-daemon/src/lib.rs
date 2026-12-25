@@ -110,30 +110,42 @@ impl<K: Clone + Eq + Hash> BoundedPayloadCache<K> {
         next.insert(key, payload);
         self.map.store(Arc::new(next));
     }
+}
 
+pub(crate) enum HistoryLookup {
+    Found(Arc<PrebuiltPayload>),
+    NotFound,
+    Ambiguous(Vec<EnvironmentId>),
+}
+
+impl BoundedPayloadCache<(GlobalThreadRef, Option<SeqCursor>)> {
     fn find_by_thread_and_cursor(
         &self,
         thread_id: &ThreadId,
         before_seq: Option<SeqCursor>,
-    ) -> Option<Arc<PrebuiltPayload>>
-    where
-        K: HistoryKeyView,
-    {
-        self.map
-            .load()
-            .iter()
-            .find(|(k, _)| k.matches(thread_id, before_seq))
-            .map(|(_, payload)| Arc::clone(payload))
-    }
-}
-
-trait HistoryKeyView {
-    fn matches(&self, thread_id: &ThreadId, before_seq: Option<SeqCursor>) -> bool;
-}
-
-impl HistoryKeyView for (GlobalThreadRef, Option<SeqCursor>) {
-    fn matches(&self, thread_id: &ThreadId, before_seq: Option<SeqCursor>) -> bool {
-        &self.0.thread_id == thread_id && self.1 == before_seq
+    ) -> HistoryLookup {
+        let map = self.map.load();
+        let mut first: Option<(&EnvironmentId, &Arc<PrebuiltPayload>)> = None;
+        let mut conflicts = BTreeSet::new();
+        for ((thread_ref, cursor), payload) in map.iter() {
+            if &thread_ref.thread_id == thread_id && *cursor == before_seq {
+                match first {
+                    None => first = Some((&thread_ref.environment_id, payload)),
+                    Some((first_env, _)) if first_env == &thread_ref.environment_id => {}
+                    Some((first_env, _)) => {
+                        conflicts.insert(first_env.clone());
+                        conflicts.insert(thread_ref.environment_id.clone());
+                    }
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            HistoryLookup::Ambiguous(conflicts.into_iter().collect())
+        } else if let Some((_, payload)) = first {
+            HistoryLookup::Found(Arc::clone(payload))
+        } else {
+            HistoryLookup::NotFound
+        }
     }
 }
 
@@ -162,27 +174,68 @@ impl DaemonState {
     pub(crate) fn history_payload(
         &self,
         thread_id: &ThreadId,
+        env_id: Option<&EnvironmentId>,
         before_seq: Option<SeqCursor>,
-    ) -> Result<Option<Arc<PrebuiltPayload>>, CoreError> {
+    ) -> Result<HistoryLookup, CoreError> {
+        if let Some(env_id) = env_id {
+            if env_id == &self.env_id {
+                return self.local_history_payload(thread_id, before_seq);
+            }
+            let key = (
+                GlobalThreadRef::new(env_id.clone(), thread_id.clone()),
+                before_seq,
+            );
+            return Ok(match self.remote_history.get(&key) {
+                Some(payload) => HistoryLookup::Found(payload),
+                None => HistoryLookup::NotFound,
+            });
+        }
+
+        match self.local_history_payload(thread_id, before_seq)? {
+            HistoryLookup::Found(payload) => Ok(HistoryLookup::Found(payload)),
+            HistoryLookup::NotFound => Ok(self
+                .remote_history
+                .find_by_thread_and_cursor(thread_id, before_seq)),
+            HistoryLookup::Ambiguous(envs) => Ok(HistoryLookup::Ambiguous(envs)),
+        }
+    }
+
+    fn local_history_payload(
+        &self,
+        thread_id: &ThreadId,
+        before_seq: Option<SeqCursor>,
+    ) -> Result<HistoryLookup, CoreError> {
         if let Some(cursor) = before_seq
             && let Some(cached) = self.local_older_history.get(&(thread_id.clone(), cursor))
         {
-            return Ok(Some(cached));
+            return Ok(HistoryLookup::Found(cached));
         }
+
+        // Only cache cursors <= last_seq captured before the query so every row < cursor is committed and immutable.
+        let cacheable = before_seq.is_some_and(|cursor| {
+            self.local_thread_last_seq(thread_id)
+                .is_some_and(|last_seq| cursor.0 <= last_seq.0)
+        });
 
         match self.store.history_page_snapshot(thread_id, before_seq) {
             Ok(payload) => {
-                if let Some(cursor) = before_seq {
+                if cacheable && let Some(cursor) = before_seq {
                     self.local_older_history
                         .insert((thread_id.clone(), cursor), Arc::clone(&payload));
                 }
-                Ok(Some(payload))
+                Ok(HistoryLookup::Found(payload))
             }
-            Err(CoreError::ThreadNotFound(_)) => Ok(self
-                .remote_history
-                .find_by_thread_and_cursor(thread_id, before_seq)),
+            Err(CoreError::ThreadNotFound(_)) => Ok(HistoryLookup::NotFound),
             Err(err) => Err(err),
         }
+    }
+
+    fn local_thread_last_seq(&self, thread_id: &ThreadId) -> Option<SeqCursor> {
+        self.store
+            .summaries()
+            .into_iter()
+            .find(|s| &s.thread_ref.thread_id == thread_id)
+            .map(|s| s.last_seq)
     }
 
     pub(crate) fn cache_remote_history_page(
@@ -341,24 +394,25 @@ impl DaemonHandle {
                 .await;
         });
 
+        let socket = bound_socket.into_disarmed_parts();
         let unix_state = Arc::clone(&state);
         let unix_task = tokio::spawn(unix_rpc::serve_unix_rpc(
-            bound_socket.listener,
+            socket.listener,
             unix_state,
             shutdown_rx,
         ));
 
         Ok(Self {
             state_dir: cfg.state_dir,
-            socket_path: bound_socket.path,
-            socket_inode: bound_socket.inode,
+            socket_path: socket.path,
+            socket_inode: socket.inode,
             socket_cleaned: false,
             loopback_port,
             state,
             shutdown_tx,
             http_task: Some(http_task),
             unix_task: Some(unix_task),
-            _socket_lock: Some(bound_socket._lock_file),
+            _socket_lock: Some(socket.lock_file),
         })
     }
 

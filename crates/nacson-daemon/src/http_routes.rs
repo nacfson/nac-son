@@ -11,13 +11,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use nacson_core::{ContentEncoding, PayloadSelection};
-use nacson_proto::{NodeId, SeqCursor, ThreadId, TimelineEvent};
+use nacson_proto::{EnvironmentId, NodeId, SeqCursor, ThreadId, TimelineEvent};
 use nacson_ssh::SshError;
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
 
-use crate::DaemonState;
+use crate::{DaemonState, HistoryLookup};
 
 const MAX_PAIR_BODY_BYTES: usize = 4 * 1024;
 const WS_CLOSE_GOING_AWAY: u16 = 1001;
@@ -117,20 +117,40 @@ async fn thread_history(
             );
         }
     };
+    let env_id = match parse_query_param(query.as_deref(), "env") {
+        Ok(env) => env.map(EnvironmentId::from),
+        Err(msg) => {
+            return no_store_json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "ok": false, "error": msg }),
+            );
+        }
+    };
     let thread_id = ThreadId::from(id);
-    let Some(payload) = (match state.history_payload(&thread_id, before_seq) {
-        Ok(payload) => payload,
+    let payload = match state.history_payload(&thread_id, env_id.as_ref(), before_seq) {
+        Ok(HistoryLookup::Found(payload)) => payload,
+        Ok(HistoryLookup::NotFound) => {
+            return no_store_json(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "ok": false, "error": format!("thread not found: {thread_id}") }),
+            );
+        }
+        Ok(HistoryLookup::Ambiguous(environments)) => {
+            return no_store_json(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "ok": false,
+                    "error": format!("ambiguous thread id: {thread_id}; specify ?env=<environment_id>"),
+                    "environments": environments,
+                }),
+            );
+        }
         Err(err) => {
             return no_store_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({ "ok": false, "error": err.to_string() }),
             );
         }
-    }) else {
-        return no_store_json(
-            StatusCode::NOT_FOUND,
-            serde_json::json!({ "ok": false, "error": format!("thread not found: {thread_id}") }),
-        );
     };
 
     let if_none_match = joined_header_value(&headers, &IF_NONE_MATCH);
@@ -314,7 +334,7 @@ fn joined_header_value(headers: &HeaderMap, name: &HeaderName) -> Option<String>
     (!out.is_empty()).then_some(out)
 }
 
-fn parse_u64_query_param(query: Option<&str>, key: &str) -> Result<Option<u64>, &'static str> {
+fn parse_query_param<'a>(query: Option<&'a str>, key: &str) -> Result<Option<&'a str>, &'static str> {
     let Some(query) = query else {
         return Ok(None);
     };
@@ -323,21 +343,28 @@ fn parse_u64_query_param(query: Option<&str>, key: &str) -> Result<Option<u64>, 
         if pair.is_empty() {
             continue;
         }
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         if k == key {
             if found.is_some() {
                 return Err("duplicate query parameter");
             }
-            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
-                return Err("invalid numeric query parameter");
+            if v.is_empty() {
+                return Err("empty query parameter");
             }
-            let parsed = v
-                .parse::<u64>()
-                .map_err(|_| "numeric query parameter overflow")?;
-            found = Some(parsed);
+            found = Some(v);
         }
     }
     Ok(found)
+}
+
+fn parse_u64_query_param(query: Option<&str>, key: &str) -> Result<Option<u64>, &'static str> {
+    let Some(v) = parse_query_param(query, key)? else {
+        return Ok(None);
+    };
+    if !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid numeric query parameter");
+    }
+    v.parse::<u64>()
+        .map(Some)
+        .map_err(|_| "numeric query parameter overflow")
 }
