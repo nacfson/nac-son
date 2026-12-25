@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{
@@ -16,8 +16,8 @@ use crate::timeline::{TimelineController, TimelineView, TimelineViewEvent, UiNot
 
 use super::WORKSPACE_BAR_FONT_PX;
 use super::actions::{
-    apply_action_outcome, dispatch_expand_patch, dispatch_refresh_diff, dispatch_timeline_action,
-    render_bar_button, render_notice_strip, spawn_on_tokio,
+    RequestGeneration, apply_action_outcome, dispatch_expand_patch, dispatch_refresh_diff,
+    dispatch_timeline_action, render_bar_button, render_notice_strip, spawn_on_tokio,
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -28,6 +28,7 @@ struct PopoutEntry {
     // Held only for headless/test pop-outs; live GPUI pop-outs own their single
     // `WindowSubscription` inside `PopoutThreadView` so closing either drops it once.
     subscription: Option<WindowSubscription>,
+    window_id: Option<WindowId>,
     window_handle: Option<AnyWindowHandle>,
 }
 
@@ -35,6 +36,7 @@ pub struct PopoutWindowRegistry {
     client: Arc<LocalDaemonClient>,
     next_id: u64,
     entries: HashMap<PopoutWindowId, PopoutEntry>,
+    closed_window_ids: HashSet<WindowId>,
 }
 
 impl PopoutWindowRegistry {
@@ -43,6 +45,7 @@ impl PopoutWindowRegistry {
             client,
             next_id: 0,
             entries: HashMap::new(),
+            closed_window_ids: HashSet::new(),
         }
     }
 
@@ -55,6 +58,26 @@ impl PopoutWindowRegistry {
         PopoutWindowId(self.next_id)
     }
 
+    fn prune_closed_window_ids(&mut self) {
+        if !self.entries.values().any(|entry| entry.window_id.is_none()) {
+            self.closed_window_ids.clear();
+        }
+    }
+
+    pub fn register_pending_popout(&mut self, thread_ref: GlobalThreadRef) -> PopoutWindowId {
+        let id = self.alloc_id();
+        self.entries.insert(
+            id,
+            PopoutEntry {
+                thread_ref,
+                subscription: None,
+                window_id: None,
+                window_handle: None,
+            },
+        );
+        id
+    }
+
     pub fn register_test_popout(&mut self, thread_ref: GlobalThreadRef) -> PopoutWindowId {
         let id = self.alloc_id();
         let subscription = self.client.subscribe_window();
@@ -63,6 +86,7 @@ impl PopoutWindowRegistry {
             PopoutEntry {
                 thread_ref,
                 subscription: Some(subscription),
+                window_id: None,
                 window_handle: None,
             },
         );
@@ -70,7 +94,13 @@ impl PopoutWindowRegistry {
     }
 
     pub fn close_popout(&mut self, win_id: PopoutWindowId) -> bool {
-        self.entries.remove(&win_id).is_some()
+        let removed = self.entries.remove(&win_id).is_some();
+        self.prune_closed_window_ids();
+        removed
+    }
+
+    pub fn fail_open_popout(&mut self, win_id: PopoutWindowId) -> bool {
+        self.close_popout(win_id)
     }
 
     pub fn open_thread_window(
@@ -82,15 +112,7 @@ impl PopoutWindowRegistry {
         rt_handle: Option<Handle>,
         cx: &mut App,
     ) -> (PopoutWindowId, Task<gpui::Result<WindowHandle<PopoutThreadView>>>) {
-        let win_id = self.alloc_id();
-        self.entries.insert(
-            win_id,
-            PopoutEntry {
-                thread_ref: thread_ref.clone(),
-                subscription: None,
-                window_handle: None,
-            },
-        );
+        let win_id = self.register_pending_popout(thread_ref.clone());
 
         let bounds = Bounds::centered(None, size(px(1160.0), px(820.0)), cx);
         let title = format!("nac-son — {thread_ref}");
@@ -124,22 +146,50 @@ impl PopoutWindowRegistry {
         (win_id, task)
     }
 
+    pub fn attach_window_id(
+        &mut self,
+        win_id: PopoutWindowId,
+        window_id: WindowId,
+        window_is_open: bool,
+    ) -> bool {
+        let closed_early = self.closed_window_ids.remove(&window_id) || !window_is_open;
+        if closed_early {
+            self.entries.remove(&win_id);
+            self.prune_closed_window_ids();
+            return false;
+        }
+        let Some(entry) = self.entries.get_mut(&win_id) else {
+            self.prune_closed_window_ids();
+            return false;
+        };
+        entry.window_id = Some(window_id);
+        self.prune_closed_window_ids();
+        true
+    }
+
     pub fn attach_window_handle(
         &mut self,
         win_id: PopoutWindowId,
         handle: AnyWindowHandle,
+        window_is_open: bool,
     ) -> bool {
-        let Some(entry) = self.entries.get_mut(&win_id) else {
+        if !self.attach_window_id(win_id, handle.window_id(), window_is_open) {
             return false;
-        };
-        entry.window_handle = Some(handle);
-        true
+        }
+        if let Some(entry) = self.entries.get_mut(&win_id) {
+            entry.window_handle = Some(handle);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn close_thread_window(&mut self, win_id: PopoutWindowId, cx: &mut App) -> bool {
         let Some(entry) = self.entries.remove(&win_id) else {
+            self.prune_closed_window_ids();
             return false;
         };
+        self.prune_closed_window_ids();
         if let Some(handle) = entry.window_handle {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
@@ -150,10 +200,17 @@ impl PopoutWindowRegistry {
         let matched = self
             .entries
             .iter()
-            .find(|(_, entry)| entry.window_handle.is_some_and(|h| h.window_id() == window_id))
-            .map(|(id, _)| *id)?;
-        self.entries.remove(&matched);
-        Some(matched)
+            .find(|(_, entry)| entry.window_id == Some(window_id))
+            .map(|(id, _)| *id);
+        if let Some(id) = matched {
+            self.entries.remove(&id);
+            self.prune_closed_window_ids();
+            return Some(id);
+        }
+        if self.entries.values().any(|entry| entry.window_id.is_none()) {
+            self.closed_window_ids.insert(window_id);
+        }
+        None
     }
 
     pub fn active_popout_count(&self) -> usize {
@@ -182,6 +239,7 @@ pub struct PopoutThreadView {
     theme: OpenCodePlexTheme,
     timeline: Entity<TimelineView>,
     inspector: Entity<InspectorView>,
+    diff_request_gen: RequestGeneration,
     notice: Option<UiNotice>,
     _subscriptions: Vec<Subscription>,
     _stream_task: Task<()>,
@@ -243,6 +301,7 @@ impl PopoutThreadView {
             theme,
             timeline,
             inspector,
+            diff_request_gen: RequestGeneration::new(),
             notice: None,
             _subscriptions: vec![timeline_sub, inspector_sub],
             _stream_task: stream_task,
@@ -290,13 +349,14 @@ impl PopoutThreadView {
         let Some(rt) = self.rt_handle.as_ref() else {
             return;
         };
+        let generation = self.diff_request_gen.advance();
         let rx = dispatch_refresh_diff(rt, Arc::clone(&self.client), self.thread_ref.clone());
         cx.spawn(async move |this, cx| {
             let Ok((thread_ref, outcome)) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |view, cx| {
-                if view.thread_ref != thread_ref {
+                if view.thread_ref != thread_ref || !view.diff_request_gen.is_current(generation) {
                     return;
                 }
                 match outcome {
@@ -377,22 +437,14 @@ impl PopoutThreadView {
                 let Some(rt) = self.rt_handle.as_ref() else {
                     return;
                 };
-                let entries = self.inspector.read_with(cx, |insp, _| {
-                    insp.controller()
-                        .files()
-                        .iter()
-                        .map(|file| file.entry.clone())
-                        .collect()
-                });
                 let rx = dispatch_expand_patch(
                     rt,
                     Arc::clone(&self.client),
                     self.thread_ref.clone(),
-                    entries,
                     rel_path.clone(),
                 );
                 cx.spawn(async move |this, cx| {
-                    let Ok((thread_ref, outcome)) = rx.await else {
+                    let Ok((thread_ref, path, outcome)) = rx.await else {
                         return;
                     };
                     let _ = this.update(cx, |view, cx| {
@@ -400,11 +452,19 @@ impl PopoutThreadView {
                             return;
                         }
                         match outcome {
-                            Ok(files) => {
-                                view.inspector.update(cx, |insp, cx| {
-                                    insp.controller_mut().apply_diff_snapshot(files);
+                            Ok(patch) => {
+                                let apply_err = view.inspector.update(cx, |insp, cx| {
+                                    let res = insp
+                                        .controller_mut()
+                                        .apply_expanded_file_patch(&path, patch);
                                     cx.notify();
+                                    res.err()
                                 });
+                                if let Some(err) = apply_err
+                                    && !matches!(err, nacson_proto::RpcError::NotFound(_))
+                                {
+                                    view.notice = Some(UiNotice::from_rpc_error(err));
+                                }
                             }
                             Err(notice) => {
                                 view.notice = Some(UiNotice::error(notice.message));

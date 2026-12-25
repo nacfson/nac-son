@@ -516,32 +516,43 @@ impl InspectorController {
 
         for entry in ordered {
             let norm_path = normalize_diff_path(&entry.path);
-            let reused = previous
-                .get(&entry.path)
-                .filter(|prev| prev.entry == entry)
-                .map(|prev| Arc::clone(&prev.hunks));
+            let matching_prev = previous.get(&entry.path);
+            let preserve_expanded = matching_prev.is_some_and(|prev| {
+                entry.capped
+                    && !prev.entry.capped
+                    && prev.entry.patch.is_some()
+                    && prev.entry.path == entry.path
+                    && prev.entry.added == entry.added
+                    && prev.entry.removed == entry.removed
+                    && prev.entry.byte_len == entry.byte_len
+                    && prev.entry.binary == entry.binary
+            });
+            let reused = matching_prev
+                .filter(|prev| prev.entry == entry || preserve_expanded)
+                .map(|prev| (prev.entry.clone(), Arc::clone(&prev.hunks)));
 
-            let (hunks, reused_from_previous) = match reused {
-                Some(hunks) => {
+            let (effective_entry, hunks, reused_from_previous) = match reused {
+                Some((prev_entry, hunks)) => {
                     for hunk in hunks.iter() {
                         let key = (norm_path.clone(), hunk.header.clone());
                         if self.staged_hunks.contains(&key) {
                             retained_staged.insert(key);
                         }
                     }
-                    (hunks, true)
+                    let chosen = if preserve_expanded { prev_entry } else { entry };
+                    (chosen, hunks, true)
                 }
                 None => {
                     let parsed = entry
                         .patch
                         .as_deref()
                         .map_or_else(Vec::new, parse_diff_hunks);
-                    (Arc::new(parsed), false)
+                    (entry, Arc::new(parsed), false)
                 }
             };
 
             next_files.push(DiffFileViewState {
-                entry,
+                entry: effective_entry,
                 hunks,
                 reused_from_previous,
             });
@@ -582,6 +593,27 @@ impl InspectorController {
         }
     }
 
+    pub fn apply_expanded_file_patch(
+        &mut self,
+        rel_path: &str,
+        patch: String,
+    ) -> Result<(), RpcError> {
+        let Some(file) = self.files.iter_mut().find(|f| f.entry.path == rel_path) else {
+            let err = RpcError::NotFound(format!("diff entry not loaded: {rel_path}"));
+            self.notice = Some(InspectorNotice::from_rpc_error(err.clone()));
+            return Err(err);
+        };
+        file.entry.capped = false;
+        file.entry.byte_len = patch.len() as u64;
+        file.entry.patch = Some(patch.clone());
+        file.hunks = Arc::new(parse_diff_hunks(&patch));
+        file.reused_from_previous = false;
+        let norm_path = normalize_diff_path(rel_path);
+        self.staged_hunks.retain(|(p, _)| p != &norm_path);
+        self.notice = None;
+        Ok(())
+    }
+
     pub async fn expand_file_patch(&mut self, rel_path: &str) -> Result<String, RpcError> {
         let env = self.thread_ref.environment_id.clone();
         let cmd = RpcCommand::ExpandFilePatch {
@@ -600,19 +632,7 @@ impl InspectorController {
                     self.notice = Some(InspectorNotice::from_rpc_error(err.clone()));
                     return Err(err);
                 }
-                let Some(file) = self.files.iter_mut().find(|f| f.entry.path == rel_path) else {
-                    let err = RpcError::NotFound(format!("diff entry not loaded: {rel_path}"));
-                    self.notice = Some(InspectorNotice::from_rpc_error(err.clone()));
-                    return Err(err);
-                };
-                file.entry.capped = false;
-                file.entry.byte_len = patch.len() as u64;
-                file.entry.patch = Some(patch.clone());
-                file.hunks = Arc::new(parse_diff_hunks(&patch));
-                file.reused_from_previous = false;
-                let norm_path = normalize_diff_path(rel_path);
-                self.staged_hunks.retain(|(p, _)| p != &norm_path);
-                self.notice = None;
+                self.apply_expanded_file_patch(rel_path, patch.clone())?;
                 Ok(patch)
             }
             Ok(other) => {

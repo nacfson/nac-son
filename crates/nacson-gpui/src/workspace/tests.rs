@@ -1,17 +1,21 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use gpui::WindowId;
 use nacson_proto::{
-    DriverKind, EnvironmentId, Etag, GlobalThreadRef, ProjectId, RpcCommand, SeqCursor,
-    ShelfBucket, ThreadId, ThreadKind, ThreadKindTag, ThreadSummary, TimelineEventBody,
-    TriggerSource,
+    DiffFileEntry, DriverKind, EnvironmentId, Etag, GlobalThreadRef, ProjectId, RpcCommand,
+    SeqCursor, ShelfBucket, ThreadId, ThreadKind, ThreadKindTag, ThreadSummary, TimelineEventBody,
+    TriggerSource, WorkerMail,
 };
 use tokio::time::timeout;
 
 use crate::client::{ClientStreamEvent, LocalDaemonClient};
-use crate::inspector::InspectorTab;
+use crate::inspector::{InspectorController, InspectorTab};
 use crate::theme::{FontMode, MIN_FONT_PX, OpenCodePlexTheme, ThemePolarity};
+use crate::timeline::{
+    ActiveInputField, MentionCandidate, TimelineController, TimelineDraftState, TimelineView,
+};
 
 use super::*;
 
@@ -456,4 +460,225 @@ fn workspace_chrome_enforces_12px_font_floor_and_version_text() {
     assert!(format_cli_version().contains("nacson"));
     assert!(format_cli_help().contains("--socket-path"));
     assert!(format_cli_help().contains("--two-pane"));
+    assert!(format_cli_help().contains("--features wayland,x11"));
+}
+
+#[tokio::test]
+async fn switching_threads_isolates_and_restores_drafts_and_mentions() {
+    let client = LocalDaemonClient::mock_connected().await;
+    let thread_a = GlobalThreadRef::new(EnvironmentId::local(), ThreadId::from("wt-a"));
+    let thread_b = GlobalThreadRef::new(EnvironmentId::local(), ThreadId::from("wt-b"));
+    let mut timeline = TimelineView::new(
+        OpenCodePlexTheme::default(),
+        TimelineController::new(client, thread_a.clone(), default_driver()),
+    );
+    let mention = MentionCandidate {
+        handle: "@wt-ref".to_owned(),
+        thread_ref: GlobalThreadRef::new(EnvironmentId::local(), ThreadId::from("wt-ref")),
+        title: "Reference thread".to_owned(),
+        kind: ThreadKindTag::WorktreeAgent,
+        project_id: Some(ProjectId::from("nac-son")),
+        diff_stats: Some((4, 1)),
+        active_pr_url: None,
+    };
+
+    timeline.set_composer_text("draft for thread A @wt-ref".to_owned());
+    timeline.attach_mention(mention.clone());
+    timeline.set_commit_draft("wip: thread A".to_owned());
+    timeline.set_pr_title_draft("Thread A PR".to_owned());
+    timeline.set_active_input(ActiveInputField::CommitMessage);
+
+    let mut drafts: HashMap<GlobalThreadRef, TimelineDraftState> = HashMap::new();
+    switch_thread_draft(&mut drafts, Some(&thread_a), &thread_b, &mut timeline);
+
+    assert_eq!(timeline.composer_text(), "");
+    assert!(timeline.attached_mentions().is_empty());
+    assert_eq!(timeline.commit_draft(), "");
+    assert_eq!(timeline.pr_title_draft(), "");
+    assert_eq!(timeline.active_input(), ActiveInputField::Composer);
+    assert_eq!(timeline.selected_mention_idx(), 0);
+    assert!(drafts.contains_key(&thread_a));
+
+    switch_thread_draft(&mut drafts, Some(&thread_b), &thread_a, &mut timeline);
+
+    assert!(!drafts.contains_key(&thread_b));
+    assert_eq!(timeline.composer_text(), "draft for thread A @wt-ref");
+    assert_eq!(timeline.attached_mentions(), std::slice::from_ref(&mention));
+    assert_eq!(timeline.commit_draft(), "wip: thread A");
+    assert_eq!(timeline.pr_title_draft(), "Thread A PR");
+    assert_eq!(timeline.active_input(), ActiveInputField::CommitMessage);
+}
+
+#[test]
+fn delta_affects_catalog_summary_throttles_body_only_deltas() {
+    let thread_ref = sample_thread_ref();
+    let driver = default_driver();
+
+    let non_catalog_events = [
+        TimelineEventBody::AssistantDelta {
+            text: "token".to_owned(),
+        },
+        TimelineEventBody::TokenUsageRecorded { tokens_used: 42 },
+        TimelineEventBody::DriverSwitched {
+            driver: driver.clone(),
+        },
+        TimelineEventBody::PullRequestLinked {
+            pr_url: "https://example.invalid/pr/1".to_owned(),
+        },
+    ];
+    for body in &non_catalog_events {
+        assert!(
+            !delta_affects_catalog_summary(body),
+            "expected no catalog refresh for {body:?}"
+        );
+    }
+
+    let catalog_events = [
+        TimelineEventBody::ThreadCreated {
+            title: "t".to_owned(),
+            kind: ThreadKind::WorktreeAgent {
+                project_id: ProjectId::from("nac-son"),
+                branch: "main".to_owned(),
+                worktree_path: PathBuf::from("/tmp/wt"),
+                driver,
+            },
+            provenance: None,
+        },
+        TimelineEventBody::PromptAppended {
+            text: "hi".to_owned(),
+            trigger_source: TriggerSource::Operator,
+        },
+        TimelineEventBody::ActiveRunChanged { run_id: None },
+        TimelineEventBody::GateRequested {
+            gate_id: "g1".to_owned(),
+            question: "approve?".to_owned(),
+        },
+        TimelineEventBody::GateResolved {
+            gate_id: "g1".to_owned(),
+            approved: true,
+            answer: None,
+        },
+        TimelineEventBody::WorkerMailReceived {
+            mail: WorkerMail::WorkerDone {
+                child: thread_ref.clone(),
+                diff_added: 1,
+                diff_removed: 0,
+                summary: "done".to_owned(),
+            },
+        },
+        TimelineEventBody::ThreadRotated {
+            successor: thread_ref,
+        },
+        TimelineEventBody::BucketChanged {
+            bucket: ShelfBucket::Working,
+        },
+        TimelineEventBody::PinnedChanged { pinned: true },
+        TimelineEventBody::SnoozedChanged { snoozed: false },
+        TimelineEventBody::Settled,
+    ];
+    for body in &catalog_events {
+        assert!(
+            delta_affects_catalog_summary(body),
+            "expected catalog refresh for {body:?}"
+        );
+    }
+}
+
+#[test]
+fn request_generation_rejects_stale_out_of_order_responses() {
+    let mut tracker = RequestGeneration::new();
+    let first = tracker.advance();
+    assert!(tracker.is_current(first));
+    let second = tracker.advance();
+    assert!(!tracker.is_current(first));
+    assert!(tracker.is_current(second));
+}
+
+#[tokio::test]
+async fn expanded_file_patch_survives_unchanged_capped_diff_snapshot_refresh() {
+    let client = LocalDaemonClient::mock_connected().await;
+    let mut ctrl = InspectorController::new(client, sample_thread_ref());
+    let expanded_patch = "\
+@@ -1,1 +1,2 @@
+ fn a() {}
++fn b() {}
+";
+    let capped_entry = DiffFileEntry {
+        path: "src/large.rs".to_owned(),
+        added: 1,
+        removed: 0,
+        capped: true,
+        binary: false,
+        byte_len: expanded_patch.len() as u64,
+        patch: None,
+    };
+
+    ctrl.apply_diff_snapshot(vec![capped_entry.clone()]);
+    assert!(ctrl.files()[0].entry.capped);
+
+    ctrl.apply_expanded_file_patch("src/large.rs", expanded_patch.to_owned())
+        .expect("expand should update loaded file in place");
+    assert!(!ctrl.files()[0].entry.capped);
+    assert_eq!(ctrl.files()[0].entry.patch.as_deref(), Some(expanded_patch));
+    assert!(ctrl.toggle_hunk_staged("src/large.rs", "@@ -1,1 +1,2 @@"));
+
+    ctrl.apply_diff_snapshot(vec![capped_entry]);
+    assert!(!ctrl.files()[0].entry.capped);
+    assert_eq!(ctrl.files()[0].entry.patch.as_deref(), Some(expanded_patch));
+    assert!(ctrl.files()[0].reused_from_previous);
+    assert!(ctrl.is_hunk_staged("src/large.rs", "@@ -1,1 +1,2 @@"));
+
+    let changed_entry = DiffFileEntry {
+        path: "src/large.rs".to_owned(),
+        added: 2,
+        removed: 0,
+        capped: true,
+        binary: false,
+        byte_len: (expanded_patch.len() as u64) + 16,
+        patch: None,
+    };
+    ctrl.apply_diff_snapshot(vec![changed_entry]);
+    assert!(ctrl.files()[0].entry.capped);
+    assert!(ctrl.files()[0].entry.patch.is_none());
+}
+
+#[tokio::test]
+async fn popout_registry_handles_close_by_window_id_pre_attach_close_and_open_failure() {
+    let client = LocalDaemonClient::mock_connected().await;
+    let mut reg = PopoutWindowRegistry::new(client);
+    let thread_ref = sample_thread_ref();
+
+    let normal_id = reg.register_pending_popout(thread_ref.clone());
+    let normal_wid = WindowId::from(101);
+    assert!(reg.attach_window_id(normal_id, normal_wid, true));
+    assert_eq!(reg.active_popout_count(), 1);
+    assert_eq!(reg.close_by_window_id(normal_wid), Some(normal_id));
+    assert_eq!(reg.active_popout_count(), 0);
+
+    let early_id = reg.register_pending_popout(thread_ref.clone());
+    let early_wid = WindowId::from(202);
+    assert_eq!(reg.close_by_window_id(early_wid), None);
+    assert!(!reg.attach_window_id(early_id, early_wid, true));
+    assert_eq!(reg.active_popout_count(), 0);
+
+    let gone_id = reg.register_pending_popout(thread_ref.clone());
+    let gone_wid = WindowId::from(303);
+    assert!(!reg.attach_window_id(gone_id, gone_wid, false));
+    assert_eq!(reg.active_popout_count(), 0);
+
+    let failed_id = reg.register_pending_popout(thread_ref);
+    assert_eq!(reg.active_popout_count(), 1);
+    assert!(reg.fail_open_popout(failed_id));
+    assert_eq!(reg.active_popout_count(), 0);
+}
+
+#[test]
+fn linux_backend_warning_emits_guidance_only_when_both_backends_missing() {
+    let msg = linux_backend_warning(true, false, false)
+        .expect("linux build without wayland/x11 should warn");
+    assert!(msg.contains("--features wayland,x11"));
+    assert_eq!(linux_backend_warning(true, true, false), None);
+    assert_eq!(linux_backend_warning(true, false, true), None);
+    assert_eq!(linux_backend_warning(true, true, true), None);
+    assert_eq!(linux_backend_warning(false, false, false), None);
 }

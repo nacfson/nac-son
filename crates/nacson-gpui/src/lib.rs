@@ -35,16 +35,17 @@ pub use timeline::{
     MentionCandidate, NoticeSeverity, THREAD_REFERENCE_VERSION, TIMELINE_BADGE_FONT_PX,
     TIMELINE_BODY_FONT_PX, TIMELINE_CALLOUT_FONT_PX, TIMELINE_HEADER_FONT_PX,
     TIMELINE_META_FONT_PX, TextSegment, ThreadReferencePayload, ThreadReferenceRecord,
-    ThreadReferenceSource, TimelineChromeTokens, TimelineController, TimelineView,
-    TimelineViewEvent, UiNotice, UserThreadAction, apply_mention_selection, copy_thread_reference,
+    ThreadReferenceSource, TimelineChromeTokens, TimelineController, TimelineDraftState,
+    TimelineView, TimelineViewEvent, UiNotice, UserThreadAction, apply_mention_selection, copy_thread_reference,
     extract_active_at_query, format_token_progress, parse_composer_input, resolve_at_query,
     resolve_at_query_with_prs, split_prose_and_callouts,
 };
 pub use workspace::{
     CliAction, CliConfig, CommandPaletteItem, DEFAULT_SOCKET_REL_PATH, PALETTE_META_FONT_PX,
     PALETTE_TITLE_FONT_PX, PaletteAction, PopoutThreadView, PopoutWindowId, PopoutWindowRegistry,
-    WORKSPACE_BAR_FONT_PX, WorkspaceKeyAction, WorkspaceLayout, WorkspaceState, WorkspaceView,
-    classify_workspace_key, default_palette_items, default_socket_path,
-    default_socket_path_from_env, filter_palette, format_cli_help, format_cli_version,
-    parse_cli_args,
+    RequestGeneration, WORKSPACE_BAR_FONT_PX, WorkspaceKeyAction, WorkspaceLayout, WorkspaceState,
+    WorkspaceView, classify_workspace_key, current_platform_backend_warning, default_palette_items,
+    default_socket_path, default_socket_path_from_env, delta_affects_catalog_summary,
+    filter_palette, format_cli_help, format_cli_version, linux_backend_warning, parse_cli_args,
+    switch_thread_draft,
 };

@@ -18,6 +18,6 @@ pub use mentions::{
 };
 pub use view::{
     ActiveInputField, TIMELINE_BADGE_FONT_PX, TIMELINE_BODY_FONT_PX, TIMELINE_CALLOUT_FONT_PX,
-    TIMELINE_HEADER_FONT_PX, TIMELINE_META_FONT_PX, TimelineChromeTokens, TimelineView,
-    TimelineViewEvent,
+    TIMELINE_HEADER_FONT_PX, TIMELINE_META_FONT_PX, TimelineChromeTokens, TimelineDraftState,
+    TimelineView, TimelineViewEvent,
 };

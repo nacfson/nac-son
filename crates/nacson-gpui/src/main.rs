@@ -8,7 +8,8 @@ use gpui::{
 use nacson_gpui::client::LocalDaemonClient;
 use nacson_gpui::timeline::UiNotice;
 use nacson_gpui::workspace::{
-    CliAction, WorkspaceState, WorkspaceView, format_cli_help, format_cli_version, parse_cli_args,
+    CliAction, WorkspaceState, WorkspaceView, current_platform_backend_warning, format_cli_help,
+    format_cli_version, parse_cli_args,
 };
 
 fn main() -> ExitCode {
@@ -73,6 +74,10 @@ fn main() -> ExitCode {
 
     let initial_state = WorkspaceState::from_cli(&config);
     let client_for_shutdown = Arc::clone(&client);
+
+    if let Some(warning) = current_platform_backend_warning() {
+        eprintln!("{warning}");
+    }
 
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)

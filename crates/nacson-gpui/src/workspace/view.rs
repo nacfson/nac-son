@@ -1,34 +1,37 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Task, Window, WindowId, div, px, rgba,
+    AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription, Task, Window, WindowId,
+    div, px,
 };
-use nacson_proto::{EnvironmentId, GlobalThreadRef, ThreadId, ThreadSummary};
+use nacson_proto::{EnvironmentId, GlobalThreadRef, RpcError, ThreadId, ThreadSummary};
 use tokio::runtime::Handle;
 
 use crate::client::{ClientStreamEvent, LocalDaemonClient, WindowSubscription};
-use crate::inspector::{HermesStatus, InspectorController, InspectorEvent, InspectorView, TerminalGridAdapter};
+use crate::inspector::{
+    HermesStatus, InspectorController, InspectorEvent, InspectorView, TerminalGridAdapter,
+};
 use crate::sidebar::{SidebarEvent, SidebarView};
-use crate::theme::{FontMode, OpenCodePlexTheme, ThemePolarity};
-use crate::timeline::{TimelineController, TimelineView, TimelineViewEvent, UiNotice, UserThreadAction};
+use crate::timeline::{
+    TimelineController, TimelineDraftState, TimelineView, TimelineViewEvent, UiNotice,
+    UserThreadAction,
+};
 
 use super::actions::{
-    apply_action_outcome, dispatch_expand_patch, dispatch_refresh_diff, dispatch_timeline_action,
-    render_bar_button, render_notice_strip, spawn_on_tokio,
+    RequestGeneration, apply_action_outcome, delta_affects_catalog_summary, dispatch_expand_patch,
+    dispatch_refresh_diff, dispatch_timeline_action, render_notice_strip, spawn_on_tokio,
 };
+use super::chrome::{render_palette_overlay, render_top_bar};
 use super::palette::{CommandPaletteItem, PaletteAction, default_palette_items, filter_palette};
 use super::popout::PopoutWindowRegistry;
 use super::{
-    PALETTE_META_FONT_PX, PALETTE_TITLE_FONT_PX, WORKSPACE_BAR_FONT_PX, WorkspaceKeyAction,
-    WorkspaceLayout, WorkspaceState, classify_workspace_key, default_driver,
+    WorkspaceKeyAction, WorkspaceLayout, WorkspaceState, classify_workspace_key, default_driver,
+    switch_thread_draft,
 };
 
 const INSPECTOR_DEFAULT_WIDTH_PX: f32 = 520.0;
-const PALETTE_MODAL_WIDTH_PX: f32 = 560.0;
-const PALETTE_LIST_MAX_HEIGHT_PX: f32 = 360.0;
 
 pub struct WorkspaceView {
     state: WorkspaceState,
@@ -38,6 +41,11 @@ pub struct WorkspaceView {
     timeline: Entity<TimelineView>,
     inspector: Entity<InspectorView>,
     catalog: Vec<ThreadSummary>,
+    drafts: HashMap<GlobalThreadRef, TimelineDraftState>,
+    catalog_refresh_in_flight: bool,
+    catalog_refresh_pending: bool,
+    catalog_request_gen: RequestGeneration,
+    diff_request_gen: RequestGeneration,
     focus_handle: FocusHandle,
     notice: Option<UiNotice>,
     _subscriptions: Vec<Subscription>,
@@ -87,7 +95,8 @@ impl WorkspaceView {
             view
         });
         let timeline = cx.new(|cx| {
-            let ctrl = TimelineController::new(Arc::clone(&client), initial_thread.clone(), default_driver());
+            let ctrl =
+                TimelineController::new(Arc::clone(&client), initial_thread.clone(), default_driver());
             TimelineView::new(theme, ctrl).with_focus_handle(cx.focus_handle())
         });
         let inspector = cx.new(|_| {
@@ -106,11 +115,14 @@ impl WorkspaceView {
             while let Some(stream_event) = subscription.recv_event().await {
                 let updated = this.update(cx, |view, cx| match stream_event {
                     ClientStreamEvent::Delta(delta) => {
+                        let affects_catalog = delta_affects_catalog_summary(&delta.body);
                         view.timeline.update(cx, |tl, cx| {
                             tl.controller_mut().apply_event(*delta);
                             cx.notify();
                         });
-                        view.refresh_catalog(cx);
+                        if affects_catalog {
+                            view.refresh_catalog(cx);
+                        }
                     }
                     ClientStreamEvent::ResyncRequired => {
                         view.refresh_catalog(cx);
@@ -134,6 +146,11 @@ impl WorkspaceView {
             timeline,
             inspector,
             catalog: Vec::new(),
+            drafts: HashMap::new(),
+            catalog_refresh_in_flight: false,
+            catalog_refresh_pending: false,
+            catalog_request_gen: RequestGeneration::new(),
+            diff_request_gen: RequestGeneration::new(),
             focus_handle,
             notice: initial_notice,
             _subscriptions: vec![sidebar_sub, timeline_sub, inspector_sub],
@@ -157,6 +174,10 @@ impl WorkspaceView {
         &mut self.registry
     }
 
+    pub(super) fn timeline(&self) -> &Entity<TimelineView> {
+        &self.timeline
+    }
+
     pub fn on_window_closed(&mut self, window_id: WindowId, cx: &mut Context<Self>) {
         if self.registry.close_by_window_id(window_id).is_some() {
             cx.notify();
@@ -165,6 +186,47 @@ impl WorkspaceView {
 
     pub fn palette_items(&self) -> Vec<CommandPaletteItem> {
         default_palette_items(&self.catalog)
+    }
+
+    pub(super) fn toggle_palette_from_chrome(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.toggle_palette();
+        if self.state.palette_open {
+            window.focus(&self.focus_handle, cx);
+        } else {
+            let tl_focus = self.timeline.read_with(cx, |tl, app| tl.focus_handle(app));
+            window.focus(&tl_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_palette_and_focus_timeline(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.close_palette();
+        let tl_focus = self.timeline.read_with(cx, |tl, app| tl.focus_handle(app));
+        window.focus(&tl_focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_polarity_from_chrome(&mut self, cx: &mut Context<Self>) {
+        self.state.toggle_polarity();
+        self.sync_theme(cx);
+    }
+
+    pub(super) fn toggle_font_from_chrome(&mut self, cx: &mut Context<Self>) {
+        self.state.toggle_font_mode();
+        self.sync_theme(cx);
+    }
+
+    pub(super) fn toggle_layout_from_chrome(&mut self, cx: &mut Context<Self>) {
+        self.state.toggle_layout();
+        cx.notify();
     }
 
     fn sync_theme(&mut self, cx: &mut Context<Self>) {
@@ -188,35 +250,50 @@ impl WorkspaceView {
         let Some(rt) = self.rt_handle.as_ref() else {
             return;
         };
+        if self.catalog_refresh_in_flight {
+            self.catalog_refresh_pending = true;
+            return;
+        }
+        self.catalog_refresh_in_flight = true;
+        self.catalog_refresh_pending = false;
+        let generation = self.catalog_request_gen.advance();
         let client = Arc::clone(self.registry.client());
         let rx = spawn_on_tokio(rt, async move { client.fetch_catalog().await });
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else {
-                return;
-            };
+            let result = rx.await;
             let _ = this.update(cx, |view, cx| {
-                match result {
-                    Ok(summaries) => {
-                        let list = summaries.as_ref().clone();
-                        view.catalog = list.clone();
-                        view.sidebar.update(cx, |sb, cx| {
-                            sb.set_summaries(list.clone());
-                            sb.set_offline_environments(BTreeSet::new());
-                            cx.notify();
-                        });
-                        view.timeline.update(cx, |tl, cx| {
-                            tl.set_catalog(list.clone());
-                            cx.notify();
-                        });
-                        if view.state.selected_thread.is_none()
-                            && let Some(first) = list.first()
-                        {
-                            view.select_thread(first.thread_ref.clone(), cx);
+                if !view.catalog_request_gen.is_current(generation) {
+                    return;
+                }
+                view.catalog_refresh_in_flight = false;
+                if let Ok(outcome) = result {
+                    match outcome {
+                        Ok(summaries) => {
+                            let list = summaries.as_ref().clone();
+                            view.catalog = list.clone();
+                            view.sidebar.update(cx, |sb, cx| {
+                                sb.set_summaries(list.clone());
+                                sb.set_offline_environments(BTreeSet::new());
+                                cx.notify();
+                            });
+                            view.timeline.update(cx, |tl, cx| {
+                                tl.set_catalog(list.clone());
+                                cx.notify();
+                            });
+                            if view.state.selected_thread.is_none()
+                                && let Some(first) = list.first()
+                            {
+                                view.select_thread(first.thread_ref.clone(), cx);
+                            }
+                        }
+                        Err(err) => {
+                            view.notice = Some(UiNotice::error(err.to_string()));
                         }
                     }
-                    Err(err) => {
-                        view.notice = Some(UiNotice::error(err.to_string()));
-                    }
+                }
+                if view.catalog_refresh_pending {
+                    view.catalog_refresh_pending = false;
+                    view.refresh_catalog(cx);
                 }
                 cx.notify();
             });
@@ -225,6 +302,11 @@ impl WorkspaceView {
     }
 
     fn select_thread(&mut self, thread_ref: GlobalThreadRef, cx: &mut Context<Self>) {
+        let outgoing = self.state.selected_thread.clone();
+        if outgoing.as_ref() == Some(&thread_ref) {
+            return;
+        }
+        let _ = self.diff_request_gen.advance();
         self.state.select_thread(Some(thread_ref.clone()));
         let client = Arc::clone(self.registry.client());
         self.sidebar.update(cx, |sb, cx| {
@@ -232,12 +314,14 @@ impl WorkspaceView {
             cx.notify();
         });
         self.timeline.update(cx, |tl, cx| {
+            switch_thread_draft(&mut self.drafts, outgoing.as_ref(), &thread_ref, tl);
             *tl.controller_mut() =
                 TimelineController::new(Arc::clone(&client), thread_ref.clone(), default_driver());
             cx.notify();
         });
         self.inspector.update(cx, |insp, cx| {
-            *insp.controller_mut() = InspectorController::new(Arc::clone(&client), thread_ref.clone());
+            *insp.controller_mut() =
+                InspectorController::new(Arc::clone(&client), thread_ref.clone());
             let mut hermes = insp.hermes().clone();
             hermes.environment_id = thread_ref.environment_id.clone();
             insp.set_hermes(hermes);
@@ -287,13 +371,16 @@ impl WorkspaceView {
         let Some(rt) = self.rt_handle.as_ref() else {
             return;
         };
+        let generation = self.diff_request_gen.advance();
         let rx = dispatch_refresh_diff(rt, Arc::clone(self.registry.client()), thread_ref);
         cx.spawn(async move |this, cx| {
             let Ok((loaded_ref, outcome)) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |view, cx| {
-                if view.state.selected_thread.as_ref() != Some(&loaded_ref) {
+                if view.state.selected_thread.as_ref() != Some(&loaded_ref)
+                    || !view.diff_request_gen.is_current(generation)
+                {
                     return;
                 }
                 match outcome {
@@ -313,7 +400,7 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn popout_active_thread(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn popout_active_thread(&mut self, cx: &mut Context<Self>) {
         let Some(thread_ref) = self.state.selected_thread.clone() else {
             self.notice = Some(UiNotice::warning("Select a thread before popping out a window."));
             cx.notify();
@@ -333,12 +420,18 @@ impl WorkspaceView {
             let _ = this.update(cx, |view, cx| {
                 match result {
                     Ok(handle) => {
-                        if !view.registry.attach_window_handle(win_id, handle.into()) {
+                        let any_handle: AnyWindowHandle = handle.into();
+                        let is_open = cx.windows().contains(&any_handle);
+                        if !view
+                            .registry
+                            .attach_window_handle(win_id, any_handle, is_open)
+                            && is_open
+                        {
                             let _ = handle.update(cx, |_, window, _| window.remove_window());
                         }
                     }
                     Err(err) => {
-                        view.registry.close_popout(win_id);
+                        view.registry.fail_open_popout(win_id);
                         view.notice = Some(UiNotice::error(format!(
                             "Failed to open pop-out window: {err}"
                         )));
@@ -351,7 +444,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn execute_palette_action(&mut self, action: PaletteAction, cx: &mut Context<Self>) {
+    pub(super) fn execute_palette_action(&mut self, action: PaletteAction, cx: &mut Context<Self>) {
         self.state.apply_palette_action(&action);
         match action {
             PaletteAction::ToggleThemePolarity | PaletteAction::ToggleFontMode => {
@@ -418,9 +511,9 @@ impl WorkspaceView {
                     return;
                 };
                 let client = Arc::clone(self.registry.client());
-                let rx = self
-                    .timeline
-                    .read_with(cx, |tl, _| dispatch_timeline_action(rt, client, tl, action.clone()));
+                let rx = self.timeline.read_with(cx, |tl, _| {
+                    dispatch_timeline_action(rt, client, tl, action.clone())
+                });
                 cx.spawn(async move |this, cx| {
                     let Ok(outcome) = rx.await else {
                         return;
@@ -466,22 +559,14 @@ impl WorkspaceView {
                 ) else {
                     return;
                 };
-                let entries = self.inspector.read_with(cx, |insp, _| {
-                    insp.controller()
-                        .files()
-                        .iter()
-                        .map(|file| file.entry.clone())
-                        .collect()
-                });
                 let rx = dispatch_expand_patch(
                     rt,
                     Arc::clone(self.registry.client()),
                     active,
-                    entries,
                     rel_path.clone(),
                 );
                 cx.spawn(async move |this, cx| {
-                    let Ok((loaded_ref, outcome)) = rx.await else {
+                    let Ok((loaded_ref, path, outcome)) = rx.await else {
                         return;
                     };
                     let _ = this.update(cx, |view, cx| {
@@ -489,11 +574,19 @@ impl WorkspaceView {
                             return;
                         }
                         match outcome {
-                            Ok(files) => {
-                                view.inspector.update(cx, |insp, cx| {
-                                    insp.controller_mut().apply_diff_snapshot(files);
+                            Ok(patch) => {
+                                let apply_err = view.inspector.update(cx, |insp, cx| {
+                                    let res = insp
+                                        .controller_mut()
+                                        .apply_expanded_file_patch(&path, patch);
                                     cx.notify();
+                                    res.err()
                                 });
+                                if let Some(err) = apply_err
+                                    && !matches!(err, RpcError::NotFound(_))
+                                {
+                                    view.notice = Some(UiNotice::from_rpc_error(err));
+                                }
                             }
                             Err(notice) => {
                                 view.notice = Some(UiNotice::error(notice.message));
@@ -525,22 +618,12 @@ impl WorkspaceView {
         );
         match action {
             WorkspaceKeyAction::TogglePalette => {
-                self.state.toggle_palette();
-                if self.state.palette_open {
-                    window.focus(&self.focus_handle, cx);
-                } else {
-                    let tl_focus = self.timeline.read_with(cx, |tl, app| tl.focus_handle(app));
-                    window.focus(&tl_focus, cx);
-                }
+                self.toggle_palette_from_chrome(window, cx);
                 cx.stop_propagation();
-                cx.notify();
             }
             WorkspaceKeyAction::ClosePalette => {
-                self.state.close_palette();
-                let tl_focus = self.timeline.read_with(cx, |tl, app| tl.focus_handle(app));
-                window.focus(&tl_focus, cx);
+                self.close_palette_and_focus_timeline(window, cx);
                 cx.stop_propagation();
-                cx.notify();
             }
             WorkspaceKeyAction::PaletteMove(delta) => {
                 let items = self.palette_items();
@@ -575,353 +658,6 @@ impl WorkspaceView {
             }
             WorkspaceKeyAction::Ignore => {}
         }
-    }
-
-    fn render_top_bar(&self, theme: OpenCodePlexTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let polarity_label = match self.state.polarity {
-            ThemePolarity::Paper => "Paper",
-            ThemePolarity::Charcoal => "Charcoal",
-        };
-        let font_label = match self.state.font_mode {
-            FontMode::PlexSeries => "Plex Series",
-            FontMode::PurePlexMono => "Plex Mono",
-        };
-        let popouts = self.registry.active_popout_count();
-
-        let mut left = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .min_w_0()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .font(theme.chrome_font().to_gpui_font(FontWeight::SEMIBOLD))
-                    .text_size(OpenCodePlexTheme::clamped_font_pixels(WORKSPACE_BAR_FONT_PX))
-                    .text_color(theme.ink_color())
-                    .child("NAC-SON"),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(theme.corner_radius())
-                    .bg(theme.surface_2_color())
-                    .border_1()
-                    .border_color(theme.hairline_color())
-                    .font(theme.chrome_font().to_gpui_font(FontWeight::NORMAL))
-                    .text_size(OpenCodePlexTheme::clamped_font_pixels(WORKSPACE_BAR_FONT_PX))
-                    .text_color(theme.muted_ink_color())
-                    .child(self.state.layout.label()),
-            );
-
-        if let Some(active) = &self.state.selected_thread {
-            left = left.child(
-                div()
-                    .truncate()
-                    .font(theme.chrome_font().to_gpui_font(FontWeight::NORMAL))
-                    .text_size(OpenCodePlexTheme::clamped_font_pixels(WORKSPACE_BAR_FONT_PX))
-                    .text_color(theme.muted_ink_color())
-                    .child(active.to_string()),
-            );
-        }
-
-        if popouts > 0 {
-            left = left.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(theme.corner_radius())
-                    .bg(theme.surface_2_color())
-                    .border_1()
-                    .border_color(theme.hairline_color())
-                    .font(
-                        theme
-                            .chrome_font()
-                            .to_gpui_tabular_font(FontWeight::SEMIBOLD),
-                    )
-                    .text_size(OpenCodePlexTheme::clamped_font_pixels(WORKSPACE_BAR_FONT_PX))
-                    .text_color(theme.info_color())
-                    .child(format!("{popouts} pop-out")),
-            );
-        }
-
-        let right = div()
-            .flex()
-            .flex_row()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(4.0))
-            .child(render_bar_button(
-                "workspace-palette-btn",
-                "Palette (Ctrl+K)",
-                self.state.palette_open,
-                theme,
-                cx.listener(|this, _event, window, cx| {
-                    this.state.toggle_palette();
-                    if this.state.palette_open {
-                        window.focus(&this.focus_handle, cx);
-                    } else {
-                        let tl_focus = this.timeline.read_with(cx, |tl, app| tl.focus_handle(app));
-                        window.focus(&tl_focus, cx);
-                    }
-                    cx.notify();
-                }),
-            ))
-            .child(render_bar_button(
-                "workspace-polarity-btn",
-                polarity_label,
-                false,
-                theme,
-                cx.listener(|this, _event, _window, cx| {
-                    this.state.toggle_polarity();
-                    this.sync_theme(cx);
-                }),
-            ))
-            .child(render_bar_button(
-                "workspace-font-btn",
-                font_label,
-                false,
-                theme,
-                cx.listener(|this, _event, _window, cx| {
-                    this.state.toggle_font_mode();
-                    this.sync_theme(cx);
-                }),
-            ))
-            .child(render_bar_button(
-                "workspace-layout-btn",
-                self.state.layout.label(),
-                self.state.layout == WorkspaceLayout::TwoPaneFocused,
-                theme,
-                cx.listener(|this, _event, _window, cx| {
-                    this.state.toggle_layout();
-                    cx.notify();
-                }),
-            ))
-            .child(render_bar_button(
-                "workspace-popout-btn",
-                "Pop out",
-                false,
-                theme,
-                cx.listener(|this, _event, _window, cx| {
-                    this.popout_active_thread(cx);
-                }),
-            ));
-
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(6.0))
-            .bg(theme.surface_1_color())
-            .border_b(OpenCodePlexTheme::hairline_width())
-            .border_color(theme.hairline_color())
-            .child(left)
-            .child(right)
-    }
-
-    fn render_palette_overlay(
-        &self,
-        theme: OpenCodePlexTheme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let items = self.palette_items();
-        let filtered = filter_palette(&self.state.palette_query, &items);
-        let selected_pos = self
-            .state
-            .palette_selected
-            .min(filtered.len().saturating_sub(1));
-
-        let backdrop = div()
-            .id("palette-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x1614_1488))
-            .on_click(cx.listener(|this, _event, window, cx| {
-                this.state.close_palette();
-                let tl_focus = this.timeline.read_with(cx, |tl, app| tl.focus_handle(app));
-                window.focus(&tl_focus, cx);
-                cx.notify();
-            }));
-
-        let query_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(10.0))
-            .bg(theme.canvas_color())
-            .border_b(OpenCodePlexTheme::hairline_width())
-            .border_color(theme.hairline_color())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font(theme.chrome_font().to_gpui_font(FontWeight::NORMAL))
-                    .text_size(OpenCodePlexTheme::clamped_font_pixels(PALETTE_TITLE_FONT_PX))
-                    .text_color(if self.state.palette_query.is_empty() {
-                        theme.muted_ink_color()
-                    } else {
-                        theme.ink_color()
-                    })
-                    .child(if self.state.palette_query.is_empty() {
-                        "Type a command or thread name...".to_owned()
-                    } else {
-                        self.state.palette_query.clone()
-                    }),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .font(theme.chrome_font().to_gpui_font(FontWeight::NORMAL))
-                    .text_size(OpenCodePlexTheme::clamped_font_pixels(PALETTE_META_FONT_PX))
-                    .text_color(theme.muted_ink_color())
-                    .child("ESC"),
-            );
-
-        let mut list = div()
-            .id("palette-results-list")
-            .flex()
-            .flex_col()
-            .max_h(px(PALETTE_LIST_MAX_HEIGHT_PX))
-            .overflow_y_scroll();
-
-        if filtered.is_empty() {
-            list = list.child(
-                div()
-                    .px(px(12.0))
-                    .py(px(14.0))
-                    .font(theme.chrome_font().to_gpui_font(FontWeight::NORMAL))
-                    .text_size(OpenCodePlexTheme::clamped_font_pixels(PALETTE_META_FONT_PX))
-                    .text_color(theme.muted_ink_color())
-                    .child("No matching commands or threads."),
-            );
-        } else {
-            for (pos, item_idx) in filtered.iter().enumerate() {
-                let item = &items[*item_idx];
-                let active = pos == selected_pos;
-                let action = item.action.clone();
-                let mut row = div()
-                    .id(SharedString::from(format!("palette-item-{}", item.id)))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .pl(px(9.0))
-                    .pr(px(12.0))
-                    .py(px(8.0))
-                    .bg(if active {
-                        theme.surface_3_color()
-                    } else {
-                        theme.surface_1_color()
-                    })
-                    .border_l(OpenCodePlexTheme::active_accent_bar_width())
-                    .border_b(OpenCodePlexTheme::hairline_width())
-                    .border_color(if active {
-                        theme.ink_color()
-                    } else {
-                        rgba(0x0000_0000)
-                    })
-                    .hover(|style| {
-                        if active {
-                            style
-                        } else {
-                            style.bg(theme.surface_2_color())
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.execute_palette_action(action.clone(), cx);
-                        let tl_focus = this.timeline.read_with(cx, |tl, app| tl.focus_handle(app));
-                        window.focus(&tl_focus, cx);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(theme.corner_radius())
-                                    .bg(theme.surface_2_color())
-                                    .border_1()
-                                    .border_color(theme.hairline_color())
-                                    .font(theme.chrome_font().to_gpui_font(FontWeight::SEMIBOLD))
-                                    .text_size(OpenCodePlexTheme::clamped_font_pixels(
-                                        PALETTE_META_FONT_PX,
-                                    ))
-                                    .text_color(theme.muted_ink_color())
-                                    .child(item.category.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font(theme.chrome_font().to_gpui_font(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    }))
-                                    .text_size(OpenCodePlexTheme::clamped_font_pixels(
-                                        PALETTE_TITLE_FONT_PX,
-                                    ))
-                                    .text_color(theme.ink_color())
-                                    .child(item.label.clone()),
-                            ),
-                    );
-                if let Some(hint) = &item.shortcut_hint {
-                    row = row.child(
-                        div()
-                            .flex_shrink_0()
-                            .font(theme.chrome_font().to_gpui_font(FontWeight::NORMAL))
-                            .text_size(OpenCodePlexTheme::clamped_font_pixels(PALETTE_META_FONT_PX))
-                            .text_color(theme.muted_ink_color())
-                            .child(hint.clone()),
-                    );
-                }
-                list = list.child(row);
-            }
-        }
-
-        let card = div()
-            .flex()
-            .flex_col()
-            .w(px(PALETTE_MODAL_WIDTH_PX))
-            .max_w_full()
-            .rounded(theme.corner_radius())
-            .bg(theme.surface_1_color())
-            .border_1()
-            .border_color(theme.focus_border_color())
-            .overflow_hidden()
-            .child(query_row)
-            .child(list);
-
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_start()
-            .pt(px(72.0))
-            .px(px(16.0))
-            .child(backdrop)
-            .child(div().relative().child(card))
     }
 }
 
@@ -958,7 +694,7 @@ impl Render for WorkspaceView {
             .size_full()
             .bg(theme.canvas_color())
             .text_color(theme.ink_color())
-            .child(self.render_top_bar(theme, cx));
+            .child(render_top_bar(self, theme, cx));
 
         if let Some(notice) = &self.notice {
             root = root.child(render_notice_strip(
@@ -975,7 +711,7 @@ impl Render for WorkspaceView {
         root = root.child(panes);
 
         if self.state.palette_open {
-            root = root.child(self.render_palette_overlay(theme, cx));
+            root = root.child(render_palette_overlay(self, theme, cx));
         }
 
         root

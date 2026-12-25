@@ -5,7 +5,10 @@ use gpui::{
     App, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
-use nacson_proto::{DiffFileEntry, GlobalThreadRef, TimelinePage};
+use nacson_proto::{
+    DiffFileEntry, GlobalThreadRef, RpcCommand, RpcError, RpcResponse, TimelineEventBody,
+    TimelinePage,
+};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
@@ -15,6 +18,46 @@ use crate::theme::OpenCodePlexTheme;
 use crate::timeline::{NoticeSeverity, TimelineController, TimelineView, UiNotice, UserThreadAction};
 
 use super::WORKSPACE_BAR_FONT_PX;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestGeneration {
+    current: u64,
+}
+
+impl RequestGeneration {
+    pub const fn new() -> Self {
+        Self { current: 0 }
+    }
+
+    pub fn advance(&mut self) -> u64 {
+        self.current = self.current.wrapping_add(1);
+        self.current
+    }
+
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.current == generation
+    }
+}
+
+pub fn delta_affects_catalog_summary(body: &TimelineEventBody) -> bool {
+    match body {
+        TimelineEventBody::AssistantDelta { .. }
+        | TimelineEventBody::TokenUsageRecorded { .. }
+        | TimelineEventBody::DriverSwitched { .. }
+        | TimelineEventBody::PullRequestLinked { .. } => false,
+        TimelineEventBody::ThreadCreated { .. }
+        | TimelineEventBody::PromptAppended { .. }
+        | TimelineEventBody::ActiveRunChanged { .. }
+        | TimelineEventBody::GateRequested { .. }
+        | TimelineEventBody::GateResolved { .. }
+        | TimelineEventBody::WorkerMailReceived { .. }
+        | TimelineEventBody::ThreadRotated { .. }
+        | TimelineEventBody::BucketChanged { .. }
+        | TimelineEventBody::PinnedChanged { .. }
+        | TimelineEventBody::SnoozedChanged { .. }
+        | TimelineEventBody::Settled => true,
+    }
+}
 
 pub(super) struct ActionOutcome {
     pub thread_ref: GlobalThreadRef,
@@ -90,6 +133,7 @@ pub(super) fn dispatch_timeline_action(
 }
 
 pub(super) type DiffPatchOutcome = (GlobalThreadRef, Result<Vec<DiffFileEntry>, InspectorNotice>);
+pub(super) type ExpandPatchOutcome = (GlobalThreadRef, String, Result<String, InspectorNotice>);
 
 pub(super) fn dispatch_refresh_diff(
     rt: &Handle,
@@ -114,21 +158,33 @@ pub(super) fn dispatch_expand_patch(
     rt: &Handle,
     client: Arc<LocalDaemonClient>,
     thread_ref: GlobalThreadRef,
-    current_entries: Vec<DiffFileEntry>,
     rel_path: String,
-) -> oneshot::Receiver<DiffPatchOutcome> {
+) -> oneshot::Receiver<ExpandPatchOutcome> {
     spawn_on_tokio(rt, async move {
-        let mut worker = InspectorController::new(client, thread_ref.clone());
-        worker.apply_diff_snapshot(current_entries);
-        let outcome = match worker.expand_file_patch(&rel_path).await {
-            Ok(_) => Ok(worker
-                .files()
-                .iter()
-                .map(|file| file.entry.clone())
-                .collect()),
+        let env = thread_ref.environment_id.clone();
+        let cmd = RpcCommand::ExpandFilePatch {
+            thread_ref: thread_ref.clone(),
+            rel_path: rel_path.clone(),
+        };
+        let outcome = match client.send_command(&env, cmd).await {
+            Ok(RpcResponse::FilePatch {
+                rel_path: returned_path,
+                patch,
+            }) if returned_path == rel_path => Ok(patch),
+            Ok(RpcResponse::FilePatch {
+                rel_path: returned_path,
+                ..
+            }) => Err(InspectorNotice::from_rpc_error(RpcError::InvalidRequest(
+                format!(
+                    "expanded patch path mismatch: expected '{rel_path}', got '{returned_path}'"
+                ),
+            ))),
+            Ok(other) => Err(InspectorNotice::from_rpc_error(RpcError::Internal(format!(
+                "expected FilePatch, got {other:?}"
+            )))),
             Err(err) => Err(InspectorNotice::from_rpc_error(err)),
         };
-        (thread_ref, outcome)
+        (thread_ref, rel_path, outcome)
     })
 }
 

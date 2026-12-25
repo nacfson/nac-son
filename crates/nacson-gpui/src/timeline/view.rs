@@ -106,6 +106,17 @@ pub enum TimelineViewEvent {
     NoticeDismissed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TimelineDraftState {
+    pub active_input: ActiveInputField,
+    pub composer_text: String,
+    pub attached_mentions: Vec<MentionCandidate>,
+    pub selected_mention_idx: usize,
+    pub mention_popup_dismissed: bool,
+    pub commit_draft: String,
+    pub pr_title_draft: String,
+}
+
 pub struct TimelineView {
     theme: OpenCodePlexTheme,
     controller: TimelineController,
@@ -241,6 +252,32 @@ impl TimelineView {
 
     pub fn attached_mentions(&self) -> &[MentionCandidate] {
         &self.attached_mentions
+    }
+
+    pub fn take_draft_state(&mut self) -> TimelineDraftState {
+        TimelineDraftState {
+            active_input: std::mem::take(&mut self.active_input),
+            composer_text: std::mem::take(&mut self.composer_text),
+            attached_mentions: std::mem::take(&mut self.attached_mentions),
+            selected_mention_idx: std::mem::take(&mut self.selected_mention_idx),
+            mention_popup_dismissed: std::mem::take(&mut self.mention_popup_dismissed),
+            commit_draft: std::mem::take(&mut self.commit_draft),
+            pr_title_draft: std::mem::take(&mut self.pr_title_draft),
+        }
+    }
+
+    pub fn restore_draft_state(&mut self, draft: TimelineDraftState) {
+        self.active_input = draft.active_input;
+        self.composer_text = draft.composer_text;
+        self.attached_mentions = draft.attached_mentions;
+        self.selected_mention_idx = draft.selected_mention_idx;
+        self.mention_popup_dismissed = draft.mention_popup_dismissed;
+        self.commit_draft = draft.commit_draft;
+        self.pr_title_draft = draft.pr_title_draft;
+    }
+
+    pub fn clear_draft_state(&mut self) {
+        self.restore_draft_state(TimelineDraftState::default());
     }
 
     pub fn selected_mention_idx(&self) -> usize {

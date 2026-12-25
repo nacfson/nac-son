@@ -1,4 +1,5 @@
 mod actions;
+mod chrome;
 mod palette;
 mod popout;
 mod view;
@@ -6,12 +7,15 @@ mod view;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use nacson_proto::{DriverKind, GlobalThreadRef};
 
 use crate::theme::{FontMode, MIN_FONT_PX, OpenCodePlexTheme, ThemePolarity};
+use crate::timeline::{TimelineDraftState, TimelineView};
 
+pub use actions::{RequestGeneration, delta_affects_catalog_summary};
 pub use palette::{CommandPaletteItem, PaletteAction, default_palette_items, filter_palette};
 pub use popout::{PopoutThreadView, PopoutWindowId, PopoutWindowRegistry};
 pub use view::WorkspaceView;
@@ -280,8 +284,59 @@ OPTIONS:
     --dark, --charcoal     Start in Charcoal dark polarity
     --pure-mono            Use IBM Plex Mono for prose and callouts
     -h, --help             Print help information and exit
-    -V, --version          Print version information and exit"
+    -V, --version          Print version information and exit
+
+LINUX DESKTOP BUILD:
+    Build with `--features wayland,x11` to enable native Wayland/X11 backends."
         .to_owned()
+}
+
+pub fn linux_backend_warning(
+    is_linux: bool,
+    has_wayland: bool,
+    has_x11: bool,
+) -> Option<&'static str> {
+    if is_linux && !has_wayland && !has_x11 {
+        Some(
+            "warning: nacson was built without 'wayland' or 'x11' features; \
+             no native Linux window backend is enabled. \
+             Rebuild with: cargo build --bin nacson --features wayland,x11",
+        )
+    } else {
+        None
+    }
+}
+
+pub fn current_platform_backend_warning() -> Option<&'static str> {
+    linux_backend_warning(
+        cfg!(target_os = "linux"),
+        cfg!(feature = "wayland"),
+        cfg!(feature = "x11"),
+    )
+}
+
+pub fn switch_thread_draft(
+    drafts: &mut HashMap<GlobalThreadRef, TimelineDraftState>,
+    outgoing: Option<&GlobalThreadRef>,
+    incoming: &GlobalThreadRef,
+    timeline: &mut TimelineView,
+) {
+    if outgoing == Some(incoming) {
+        return;
+    }
+    let outgoing_draft = timeline.take_draft_state();
+    if let Some(prev) = outgoing {
+        if outgoing_draft == TimelineDraftState::default() {
+            drafts.remove(prev);
+        } else {
+            drafts.insert(prev.clone(), outgoing_draft);
+        }
+    }
+    if let Some(restored) = drafts.remove(incoming) {
+        timeline.restore_draft_state(restored);
+    } else {
+        timeline.clear_draft_state();
+    }
 }
 
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliAction, String>
