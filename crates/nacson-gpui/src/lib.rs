@@ -1,8 +1,16 @@
 pub mod client;
+pub mod sidebar;
 pub mod theme;
 
 pub use client::{
     ClientError, ClientStreamEvent, LocalDaemonClient, MAX_CLIENT_FRAME_BYTES, WindowSubscription,
+};
+pub use sidebar::{
+    OFFLINE_CACHE_BADGE, SIDEBAR_BADGE_FONT_PX, SIDEBAR_HEADER_FONT_PX,
+    SIDEBAR_ROW_TITLE_FONT_PX, SIDEBAR_WIDTH_PX, SidebarChromeTokens, SidebarEvent,
+    SidebarSections, SidebarState, SidebarView, active_row_accent_width_px, format_diff_stats,
+    host_status_badge, is_selected, kind_badge, project_group_label, row_status_indicator,
+    working_toggle_label,
 };
 pub use theme::{
     ACTIVE_ACCENT_BAR_PX, CHARCOAL_INK, DARK_CANVAS, DARK_SURFACE_1, DARK_SURFACE_2,

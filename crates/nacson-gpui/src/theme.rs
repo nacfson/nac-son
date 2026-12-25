@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 pub const PAPER_CANVAS: u32 = 0xfdfcfc;
 pub const PAPER_SURFACE_1: u32 = 0xf8f7f7;
 pub const PAPER_SURFACE_2: u32 = 0xf1eeee;
@@ -100,6 +102,25 @@ impl FontStack {
             }
         }
         self.generic_fallback
+    }
+
+    pub fn to_gpui_font(&self, weight: gpui::FontWeight) -> gpui::Font {
+        gpui::Font {
+            family: self.primary.into(),
+            features: gpui::FontFeatures::default(),
+            fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
+                self.cjk_fallback.to_owned(),
+                self.generic_fallback.to_owned(),
+            ])),
+            weight,
+            style: gpui::FontStyle::Normal,
+        }
+    }
+
+    pub fn to_gpui_tabular_font(&self, weight: gpui::FontWeight) -> gpui::Font {
+        let mut font = self.to_gpui_font(weight);
+        font.features = gpui::FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]));
+        font
     }
 }
 
@@ -221,6 +242,10 @@ impl OpenCodePlexTheme {
         gpui::rgb(self.muted_ink_rgb)
     }
 
+    pub fn primary_color(&self) -> gpui::Rgba {
+        gpui::rgb(self.primary_rgb)
+    }
+
     pub fn hairline_color(&self) -> gpui::Rgba {
         gpui::rgba(self.hairline_rgba)
     }
@@ -251,6 +276,10 @@ impl OpenCodePlexTheme {
 
     pub fn hairline_width() -> gpui::Pixels {
         gpui::px(HAIRLINE_PX)
+    }
+
+    pub fn active_accent_bar_width() -> gpui::Pixels {
+        gpui::px(ACTIVE_ACCENT_BAR_PX)
     }
 
     pub fn clamped_font_pixels(px: f32) -> gpui::Pixels {
@@ -378,6 +407,7 @@ mod tests {
         assert_eq!(paper.surface_3_color(), gpui::rgb(PAPER_SURFACE_3));
         assert_eq!(paper.ink_color(), gpui::rgb(CHARCOAL_INK));
         assert_eq!(paper.muted_ink_color(), gpui::rgb(STRONG_FOCUS_BORDER));
+        assert_eq!(paper.primary_color(), gpui::rgb(CHARCOAL_INK));
         assert_eq!(paper.hairline_color(), gpui::rgba(0x0f00_0024));
         assert_eq!(paper.focus_border_color(), gpui::rgb(STRONG_FOCUS_BORDER));
         assert_eq!(paper.info_color(), gpui::rgb(0x007aff));
@@ -386,7 +416,31 @@ mod tests {
         assert_eq!(paper.danger_color(), gpui::rgb(0xd70015));
         assert_eq!(paper.corner_radius(), gpui::px(4.0));
         assert_eq!(OpenCodePlexTheme::hairline_width(), gpui::px(1.0));
+        assert_eq!(OpenCodePlexTheme::active_accent_bar_width(), gpui::px(3.0));
         assert_eq!(OpenCodePlexTheme::clamped_font_pixels(9.0), gpui::px(12.0));
         assert_eq!(OpenCodePlexTheme::clamped_font_pixels(15.0), gpui::px(15.0));
+
+        let regular = paper.chrome_font().to_gpui_font(gpui::FontWeight::NORMAL);
+        assert_eq!(regular.family.as_ref(), "IBM Plex Mono");
+        assert_eq!(
+            regular.fallbacks.as_ref().map(|f| f.fallback_list()),
+            Some(
+                [
+                    "IBM Plex Sans KR".to_owned(),
+                    "monospace".to_owned(),
+                ]
+                .as_slice()
+            )
+        );
+        assert!(regular.features.tag_value_list().is_empty());
+
+        let tabular = paper
+            .chrome_font()
+            .to_gpui_tabular_font(gpui::FontWeight::SEMIBOLD);
+        assert_eq!(tabular.weight, gpui::FontWeight::SEMIBOLD);
+        assert_eq!(
+            tabular.features.tag_value_list(),
+            [("tnum".to_owned(), 1)].as_slice()
+        );
     }
 }
